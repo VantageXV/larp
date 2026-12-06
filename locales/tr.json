@@ -257,6 +257,8 @@
         "setting.exposure.label": "Pozlama (EV)",
         "setting.first_person.about": "Karakterin gözünden görünüm, yürürken ve sürerken (oyunda var ama hiçbir kontrol açmıyor). F7 de değiştirir. Yalnızca oyun sürümü 1.0.2.1.",
         "setting.first_person.label": "Birinci şahıs görünümü",
+        "setting.fov.about": "Kameraların dikey görüş alanını oyununkine göre bu oranda genişletir (kamera karakterden daha uzakta hissedilir); ayıklama, akış, ışınlar ve kare üretimi buna uyar. Ara sahneler ve nişan alma da genişler; birinci şahıs görünümü kendi alanını korur. Hemen etkili olur. Yalnızca oyun sürümü 1.0.2.1.",
+        "setting.fov.label": "Görüş alanı",
         "setting.frame_generation.about": "Oyun kareleri arasına eklenen kare sayısı: 1 ila 3 (2x–4x; FSR 1 kare üretir). DLSS veya FSR gerekir.",
         "setting.frame_generation.label": "Kare üretimi",
         "setting.frame_generator.about": "Ara kare üreteci: NVIDIA DLSS veya AMD FSR. Her iki ölçekleyiciyle de çalışır.",

@@ -260,6 +260,8 @@
         "setting.exposure.label": "Belichtung (EV)",
         "setting.first_person.about": "Sicht aus den Augen der Figur, zu Fuß und im Fahrzeug (im Spiel vorhanden, aber ohne Taste). F7 schaltet sie ebenfalls um. Nur Spielversion 1.0.2.1.",
         "setting.first_person.label": "Ego-Perspektive",
+        "setting.fov.about": "Vergrößert das vertikale Sichtfeld der Kameras um diesen Anteil gegenüber dem des Spiels (die Kamera wirkt weiter von der Figur entfernt); Culling, Streaming, Strahlen und Bildgenerierung folgen. Zwischensequenzen und Zielen werden ebenfalls weiter; die Ego-Perspektive behält ihr eigenes. Wirkt sofort. Nur Spielversion 1.0.2.1.",
+        "setting.fov.label": "Sichtfeld",
         "setting.frame_generation.about": "Zwischenbilder pro Titelframe: eins bis drei (2x bis 4x; FSR erzeugt eins). Benötigt DLSS oder FSR.",
         "setting.frame_generation.label": "Frame-Generierung",
         "setting.frame_generator.about": "Erzeuger für Zwischenbilder: NVIDIA DLSS oder AMD FSR. Beide funktionieren mit jedem Upscaler.",

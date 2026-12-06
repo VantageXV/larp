@@ -260,6 +260,8 @@
         "setting.exposure.label": "Exposition (EV)",
         "setting.first_person.about": "Vue depuis les yeux du personnage, à pied et en conduisant (présente dans le jeu, sans commande pour l'activer). F7 la bascule aussi. Version du jeu 1.0.2.1 uniquement.",
         "setting.first_person.label": "Vue à la première personne",
+        "setting.fov.about": "Élargit le champ de vision vertical des caméras de cette proportion par rapport à celui du jeu (la caméra semble plus éloignée du personnage) ; l'élimination, le streaming, les rayons et la génération d'images suivent. Les cinématiques et la visée s'élargissent aussi ; la vue à la première personne garde le sien. Effet immédiat. Version du jeu 1.0.2.1 uniquement.",
+        "setting.fov.label": "Champ de vision",
         "setting.frame_generation.about": "Images générées entre chaque image du titre : 1 à 3 (2x à 4x ; FSR en génère 1). Nécessite DLSS ou FSR.",
         "setting.frame_generation.label": "Génération d'images",
         "setting.frame_generator.about": "Générateur d'images intermédiaires : NVIDIA DLSS ou AMD FSR. Compatible avec les deux upscalers.",

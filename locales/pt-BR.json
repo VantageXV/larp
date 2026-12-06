@@ -256,6 +256,8 @@
         "setting.exposure.label": "Exposição (EV)",
         "setting.first_person.about": "A visão dos olhos do personagem, a pé e dirigindo (o jogo tem essa vista, mas nenhum controle a alcança). F7 também alterna. Somente na build 1.0.2.1.",
         "setting.first_person.label": "Visão em primeira pessoa",
+        "setting.fov.about": "Amplia o campo de visão vertical das câmeras nesta proporção em relação ao do jogo (a câmera parece mais distante do personagem); descarte, streaming, raios e geração de quadros acompanham. Cenas e mira também se ampliam; a visão em primeira pessoa mantém o seu. Efeito imediato. Somente versão do jogo 1.0.2.1.",
+        "setting.fov.label": "Campo de visão",
         "setting.frame_generation.about": "Quadros gerados entre os quadros do jogo: um, dois ou três para cada quadro (2x a 4x; o FSR cria um). Requer upscaling DLSS ou FSR.",
         "setting.frame_generation.label": "Geração de quadros",
         "setting.frame_generator.about": "O que gera os quadros entre os quadros do jogo: geração de quadros NVIDIA DLSS ou AMD FSR. Ambas funcionam com qualquer upscaler.",

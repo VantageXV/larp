@@ -29,8 +29,10 @@ fn reference(x: u32, rtz: bool) -> u32 {
         q
     } else {
         let s1 = s.wrapping_sub(1);
-        let half = (mant >> s1) & 1;
-        let below = (1u32 << s1).wrapping_sub(1);
+        // (s is 0 only for normal results, where this rounding is not used:
+        // the shifts must not overflow there)
+        let half = mant.checked_shr(s1).unwrap_or(0) & 1;
+        let below = 1u32.checked_shl(s1).unwrap_or(0).wrapping_sub(1);
         let rest = u32::from(mant & below != 0);
         let tie = rest | (q & 1);
         q + (half & tie)
