@@ -557,12 +557,6 @@ pub(crate) struct HostPipeline {
     /// (`larp_shader::emit::rect_list_gs`): its rectangle draws go out
     /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
-    /// One colour target blended premultiplied over what is there (source
-    /// one, destination one minus source alpha): the shape of the title's
-    /// interface composite, which `crate::draw` places in the middle of a
-    /// wide picture (`LARP_UI_LETTERBOX`) when its hashes are not the
-    /// known pair. Always false for compute and mesh.
-    pub(crate) over: bool,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
     /// Its depth, stencil, cull and blend state in short, for the frame
@@ -883,7 +877,6 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
-                over: false,
                 state: String::new(),
                 samples: 1,
                 sample_mask: u32::MAX,
@@ -952,7 +945,6 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
-                over: false,
                 state: String::new(),
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
@@ -1095,10 +1087,6 @@ impl HostPipeline {
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
-            over: g.targets.NumRenderTargets == 1 && {
-                let b = &g.blend.RenderTarget[0];
-                b.BlendEnable.as_bool() && b.SrcBlend == D3D12_BLEND_ONE && b.DestBlend == D3D12_BLEND_INV_SRC_ALPHA
-            },
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),

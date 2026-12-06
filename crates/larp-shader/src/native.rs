@@ -169,15 +169,10 @@ impl NativeProgram {
     /// 32-bit format, so exports carry the shader's values unconverted (as
     /// the console does at pipeline creation for that format). A program
     /// with a rule of its own that replaces code gets that code here too,
-    /// on the hosts the rule is for ([`crate::emit::by_hash`]), and a compute program that
-    /// makes or reads the lists of screen tiles those of a wide scene's ([`crate::wide_tiles`]).
+    /// on the hosts the rule is for ([`crate::emit::by_hash`]).
     pub fn patched_code(&self) -> Vec<u8> {
         let mut code = self.code.clone();
         crate::emit::by_hash::replace_code(&mut code);
-        // The lists of screen tiles' words on a scene wider than 4096 pixels.
-        if self.stage == HwStage::Cs {
-            crate::wide_tiles::patch(&mut code, self.wave64);
-        }
         if let StageIo::Ps { patches, .. } = &self.io {
             for p in patches {
                 let at = p.offset as usize * 4;

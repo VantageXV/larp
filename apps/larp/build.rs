@@ -10,10 +10,9 @@
 //! source is copied beside the output. A source that includes
 //! `view_heap_layout.hlsli` is compiled with `-D LARP_VIEW_HEAP_SIZE=1000000u`
 //! there and again with `=2097152u` into `heap-2097152/`, its form for the
-//! 2M-slot descriptor heap. A source that includes `tile_word.hlsli` is also
-//! compiled with `-D LARP_WIDE_TILES=1` into `wide-tiles/<16 hex>.<stage>.dxil`
-//! under each of those folders, its form for a wide output's lists of screen
-//! tiles. A file that fails, or is misnamed, fails the build.
+//! 2M-slot descriptor heap. `191ecaed66eea3b1.compute` is also compiled with
+//! `-Od` into `nvidia-od/` (and its `heap-2097152/`). A file that fails, or is
+//! misnamed, fails the build.
 //!
 //! The compiler is dxc: the one `DXC` names, else on a Windows host the
 //! newest of the Windows Kits, else `dxc` on the path. Flags: `-O3` (dxc's
@@ -50,13 +49,9 @@ fn main() {
     replacements();
 }
 
-/// The subfolder of the output with the replacements' forms for a wide output's lists of
-/// screen tiles (`shaders/replace/tile_word.hlsli`, `LARP_WIDE_TILES`).
-const WIDE_TILES: &str = "wide-tiles";
-
 /// The subfolder of the output with the replacements' forms for the 2M-slot descriptor heap
 /// (`shaders/replace/view_heap_layout.hlsli`, `LARP_VIEW_HEAP_SIZE=2097152u`); the output's
-/// top is the 1M-slot form. Each has its own [`WIDE_TILES`] subfolder.
+/// top is the 1M-slot form.
 const LARGE_HEAP: &str = "heap-2097152";
 
 /// A replacement's stage names and dxc's target profiles.
@@ -191,10 +186,8 @@ fn replacements() {
         }
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         // A replacement with the view heap's layout (`view_heap_layout.hlsli`) is compiled
-        // for each descriptor heap size; one that reads or writes the lists of screen tiles
-        // (`tile_word.hlsli`) also in its form for a wide output's words, in each of those.
+        // for each descriptor heap size.
         let uses_layout = source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
-        let tiles = source.contains("\"tile_word.hlsli\"");
         // 191ecaed66eea3b1 also gets an -Od sidecar under `nvidia-od/` (#1201, #1265).
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
         let mut heaps: Vec<(PathBuf, u32, &'static str)> = vec![(out.clone(), 1_000_000, "-O3")];
@@ -207,30 +200,20 @@ fn replacements() {
                 heaps.push((out.join("nvidia-od").join(LARGE_HEAP), 2_097_152, "-Od"));
             }
         }
-        for (heap_dir, heap_size, opt_flag) in heaps {
-            for wide in [false, true] {
-                let dir = if wide { heap_dir.join(WIDE_TILES) } else { heap_dir.clone() };
-                let to = dir.join(format!("{name}.dxil"));
-                if wide && !tiles {
-                    let _ = std::fs::remove_file(&to);
-                    continue;
-                }
-                if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
-                    continue;
-                }
-                let mut defines = Vec::new();
-                if uses_layout {
-                    defines.push(format!("LARP_VIEW_HEAP_SIZE={heap_size}u"));
-                }
-                if wide {
-                    defines.push("LARP_WIDE_TILES=1".to_owned());
-                }
-                if let Err(e) = std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display())) {
-                    failed.push(e);
-                    continue;
-                }
-                jobs.push((path.as_path(), to, profile, defines, opt_flag));
+        for (dir, heap_size, opt_flag) in heaps {
+            let to = dir.join(format!("{name}.dxil"));
+            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+                continue;
             }
+            let mut defines = Vec::new();
+            if uses_layout {
+                defines.push(format!("LARP_VIEW_HEAP_SIZE={heap_size}u"));
+            }
+            if let Err(e) = std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display())) {
+                failed.push(e);
+                continue;
+            }
+            jobs.push((path.as_path(), to, profile, defines, opt_flag));
         }
     }
     if !jobs.is_empty() {

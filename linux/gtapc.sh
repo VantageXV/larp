@@ -4,23 +4,20 @@
 #   - every cache, save, log and the Wine prefix under GTAPC/runtime/larp (outside this checkout, as
 #     .larp-root requires);
 #   - Series X, a 60 fps cap, native rendering (no upscaler or frame generation);
-#   - the window on the right half of the 5120x1440 desktop;
+#   - a 2560x1440 (16:9) window;
 #   - the DualSense through larp's native HID path (adaptive triggers, trigger rumble, lightbar,
 #     PlayStation prompts).
 #
 # Usage: linux/gtapc.sh [run.sh options]           play (audio on)
 #        MUTE=1 linux/gtapc.sh                      muted (test runs)
-#        WIDE=1 linux/gtapc.sh                      native 5120x1440 (32:9) over the whole monitor
-#        WIDE=1 FOV=1.2 linux/gtapc.sh              the same, cameras' field of view x1.2 (or F10 > Picture, live)
-#        WIDE=1 WIDE_UI=ours linux/gtapc.sh         5120x1440 through our own wide path (title's full-width HUD)
-#        WIDE=1 FULLSCREEN=1 linux/gtapc.sh         the same, borderless over the whole monitor (no borders, no bars)
+#        FOV=1.2 linux/gtapc.sh                     cameras' field of view x1.2 (or F10 > Picture, live)
+#        FULLSCREEN=1 linux/gtapc.sh                borderless over the whole monitor
 #        linux/gtapc.sh --print-env                 show what would run
 #        PRECOMPILE=1 linux/gtapc.sh [-- --jobs 8]  no game: translate every shader of the game into the cache
 #                                                   and list unseen pipelines for the next start's prewarm
 #                                                   (larp precompile, same env as a run; log: precompile.log)
 # Env (all optional): LARP_HOME, PROTONPATH, LARP_GAME_EXE, LARP_WINDOW_RECT (X,Y,W,H; "" = larp's own
 #   fit), CONSOLE (series-x), LARP_FRAME_RATE (60), LARP_DS_LIGHTBAR (RRGGBB), MUTE=1, PROFILE (release),
-#   WIDE=1 / LARP_DISPLAY_WIDE (WxH, height 1440), LARP_UI_LETTERBOX (unset: the title lays its HUD out over the full width; 16x9 squeezes it into a centred band).
 #   FOV / LARP_FOV (1.2, +20%; unset = settings.ini's fov, changeable live in F10).
 #   LARP_PIPELINE_DRIVER_CACHE=0: the NVIDIA driver's own shader disk cache off (__GL_SHADER_DISK_CACHE=0),
 #   so every pipeline is created from larp's pipeline blobs alone; a blob written while the driver's cache
@@ -62,26 +59,12 @@ export LARP_SHADER_PRELOAD=${LARP_SHADER_PRELOAD:-0}
 # FOV=1.2 or FOV=+20% (LARP_FOV): the cameras' vertical field of view times this, fixed for the run (the F10
 # row is then locked). Unset (default): settings.ini's fov, stock unless changed live in F10 > Picture > Field of view.
 if [ -n "${FOV:-}" ]; then export LARP_FOV=$FOV; fi
-# WIDE=1 (or LARP_DISPLAY_WIDE=WxH set): the title's own output patched to 5120x1440 (32:9), the window
-# over the whole monitor, the HUD laid out by the title over the full width (LARP_UI_LETTERBOX=16x9 bands it).
-# WIDE=1 (WIDE_UI=stock, the default): 5120x1440 through upstream larp's own native-output path, with its
-# virtual HUD (F10 > Picture > HUD placement / HUD scale, live). WIDE_UI=ours: our LARP_DISPLAY_WIDE path.
-if [ "${WIDE:-0}" = 1 ] && [ "${WIDE_UI:-stock}" = stock ]; then
-  export LARP_RESOLUTION=${LARP_RESOLUTION:-5120x1440} LARP_EXPERIMENTAL_VIRTUAL_HUD=${LARP_EXPERIMENTAL_VIRTUAL_HUD:-1}
-  export LARP_WINDOW_RECT=${LARP_WINDOW_RECT-0,0,${LARP_RESOLUTION%[xX]*},1440}
-  unset LARP_DISPLAY_WIDE
-elif [ "${WIDE:-0}" = 1 ] || [ -n "${LARP_DISPLAY_WIDE:-}" ]; then
-  export LARP_DISPLAY_WIDE=${LARP_DISPLAY_WIDE:-5120x1440}
-  export LARP_WINDOW_RECT=${LARP_WINDOW_RECT-0,0,${LARP_DISPLAY_WIDE%[xX]*},1440}
-  unset LARP_RESOLUTION
-fi
-# FULLSCREEN=1: larp's borderless fullscreen from the start (Alt+Enter toggles it live). With WIDE=1 the
-# picture is the monitor's own 5120x1440, so no bars; a 16:9 run gets bars at the sides.
+# FULLSCREEN=1: larp's borderless fullscreen from the start (Alt+Enter toggles it live).
 if [ "${FULLSCREEN:-0}" = 1 ]; then
   export LARP_DISPLAY_MODE=${LARP_DISPLAY_MODE:-borderless}
   export LARP_WINDOW_RECT=${LARP_WINDOW_RECT-}
 fi
-export LARP_WINDOW_RECT=${LARP_WINDOW_RECT-2560,0,2560,1440}
+export LARP_WINDOW_RECT=${LARP_WINDOW_RECT-0,0,2560,1440}
 [ -n "$LARP_WINDOW_RECT" ] || unset LARP_WINDOW_RECT
 
 # DualSense: native HID (no SDL3.dll beside larp.exe, or SDL takes the pad without triggers or lightbar).

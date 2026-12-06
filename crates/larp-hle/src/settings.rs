@@ -61,15 +61,6 @@ struct Opt {
 impl Opt {
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
-        // A wide output (`LARP_DISPLAY_WIDE`) is the patched SDR mode's: the
-        // title's output setting is held at the stock Series X size, which
-        // the patch replaces, whatever the file, the environment or the
-        // title's saved settings ask (`put` also clears the legacy UI flag).
-        if matches!(self.def.target, Target::OutputSize { .. })
-            && let Some((w, h)) = larp_core::display::wide()
-        {
-            return Some(size(w, h));
-        }
         self.env
             .as_ref()
             .map(|e| e.1)
@@ -557,10 +548,6 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
 /// Returns the explicitly requested output resolution `(width, height)` from
 /// `LARP_RESOLUTION` or `settings.ini`, or `None` when left at default.
 pub fn requested_resolution() -> Option<(u32, u32)> {
-    // A wide output sizes the title's display memory itself (`apps/larp` `wide.rs`).
-    if larp_core::display::wide().is_some() {
-        return None;
-    }
     let guard = state();
     let s = guard.as_ref()?;
     for o in &s.opts {
@@ -686,18 +673,6 @@ pub fn load(path: PathBuf) {
         }
     );
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
-        if let Some((w, h)) = larp_core::display::wide() {
-            larp_gpu::set_present_size(w, h);
-            let ignored = if o.env.is_some() || o.running.is_some() {
-                " (LARP_RESOLUTION / LARP_NATIVE_OUTPUT / settings.ini resolution ignored)".to_owned()
-            } else {
-                String::new()
-            };
-            println!(
-                "resolution     LARP_DISPLAY_WIDE={w}x{h}: the title's output setting made {w}x{h}, the patched mode's, legacy UI flag off{ignored}"
-            );
-            continue;
-        }
         if let Some(value) = o.written() {
             let (width, height) = size_of(value);
             larp_gpu::set_present_size(width, height);
@@ -897,13 +872,6 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                 let (w, h) = size_of(v);
                 write(block, width_at, Kind::U32, f64::from(w));
                 write(block, height_at, Kind::U32, f64::from(h));
-                if larp_core::display::wide().is_some() {
-                    // A wide output: the stock layout, two scanout buffers of
-                    // the patched mode's size and no legacy 4K UI surfaces,
-                    // which the patched pool has no room for.
-                    write(block, 0x638, Kind::Bool, 0.0);
-                    return;
-                }
                 // When rendering below 4K (e.g. 2560x1440 or 1920x1080 on Series X), enable
                 // the title's legacy 4K UI layout flag (+0x638) and size (+0x63C/+0x640) so
                 // HUD/menus scale properly and match the patched UI memory pool (Issues #7, #14).

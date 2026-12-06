@@ -166,13 +166,7 @@ elif ! larp_has_native_d3dcompiler; then
   printf 'warning: native d3dcompiler_47.dll is not installed in %s/pfx; host ray tracing will stay disabled until %s/setup.sh runs.\n' "$WINEPREFIX" "$SCRIPT_DIR" >&2
 fi
 
-if [[ -n "${LARP_DISPLAY_WIDE:-}" ]]; then
-  if [[ ! "$LARP_DISPLAY_WIDE" =~ ^[0-9]+[xX]1440$ ]] || (( ${LARP_DISPLAY_WIDE%[xX]*} < 2560 || ${LARP_DISPLAY_WIDE%[xX]*} > 7680 || ${LARP_DISPLAY_WIDE%[xX]*} % 8 != 0 )); then
-    printf 'warning: LARP_DISPLAY_WIDE=%s is not a wide size (a width of 2560 to 7680, a multiple of 8, by 1440: 5120x1440); larp ignores it.\n' "$LARP_DISPLAY_WIDE" >&2
-  elif [[ -n "${LARP_RESOLUTION:-}" ]]; then
-    printf 'warning: LARP_RESOLUTION=%s is ignored: LARP_DISPLAY_WIDE=%s sets the output.\n' "$LARP_RESOLUTION" "$LARP_DISPLAY_WIDE" >&2
-  fi
-elif [[ -n "${LARP_RESOLUTION:-}" ]]; then
+if [[ -n "${LARP_RESOLUTION:-}" ]]; then
   printf 'warning: LARP_RESOLUTION=%s is set; Xbox Series X builds allocate a fixed 64 MiB 4K backbuffer arena and can assert on lower resolutions.\n' "$LARP_RESOLUTION" >&2
 fi
 
@@ -290,8 +284,6 @@ LARP_FRAME_GENERATION:        ${LARP_FRAME_GENERATION:-}
 LARP_FRAME_GENERATOR:         ${LARP_FRAME_GENERATOR:-}
 LARP_REFLEX:                  ${LARP_REFLEX:-}
 LARP_DISPLAY_MODE:            ${LARP_DISPLAY_MODE:-}
-LARP_DISPLAY_WIDE:            ${LARP_DISPLAY_WIDE:-}
-LARP_UI_LETTERBOX:            ${LARP_UI_LETTERBOX:-}
 LARP_WINDOW_RECT:             ${LARP_WINDOW_RECT:-}
 LARP_PRELOAD_THREADS:         $LARP_PRELOAD_THREADS
 LARP_DSTORAGE_WORKERS:        $LARP_DSTORAGE_WORKERS

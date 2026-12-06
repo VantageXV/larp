@@ -403,12 +403,11 @@ fn validate_layout(
 
 /// The parts [`bound_split`] makes of a dispatch, the most groups of each,
 /// and the bytes between them. Six parts (393,210 groups) hold the final
-/// gather's 8 groups for each 16x16 tile of the widest output
-/// (`LARP_DISPLAY_WIDE=7680x1440`: 345,600; 5120x1440: 230,400), whose
-/// scene is the output's size: with two, a record past 131,070 groups was
+/// gather's 8 groups for each 16x16 tile of a scene up to 7680x1440 or
+/// 3840x2160 (259,200 groups): with two, a record past 131,070 groups was
 /// clamped to 65,535 (the clamp's `given.x <= SPLIT * 65535` fails), and
-/// the tiles past them kept the light of frames before (another scene's,
-/// over most of a 32:9 picture). Only [`parts`] of them are executed.
+/// the tiles past them kept the light of frames before. Only [`parts`] of
+/// them are executed.
 pub(crate) const SPLIT: u32 = 6;
 /// The parts executed of [`SPLIT`]: all of them, whatever the output.
 pub(crate) fn parts() -> u32 {

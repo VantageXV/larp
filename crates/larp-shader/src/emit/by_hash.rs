@@ -534,22 +534,6 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     }
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
-    // [`crate::wide_tiles`], in a run whose lists of screen tiles are wide (the code
-    // `patched_code` gives then)
-    if crate::wide_tiles::on() {
-        for p in program.iter().filter(|p| p.stage == crate::HwStage::Cs) {
-            let sites = crate::wide_tiles::sites(&p.code, p.wave64);
-            if !sites.is_empty() {
-                f.u64(8);
-                f.list(&sites, |f, s| {
-                    f.usize(s.at);
-                    f.u32(s.stock);
-                    f.u32(s.ours);
-                });
-                any = true;
-            }
-        }
-    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 

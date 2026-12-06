@@ -17,7 +17,6 @@ pub mod native;
 pub mod resource;
 pub mod spill;
 pub mod structure;
-pub mod wide_tiles;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
@@ -90,7 +89,6 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("resource.rs"),
         include_str!("spill.rs"),
         include_str!("structure.rs"),
-        include_str!("wide_tiles.rs"),
     ]
 }
 

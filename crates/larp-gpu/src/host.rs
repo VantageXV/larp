@@ -14522,18 +14522,8 @@ impl Host {
             })
             .collect();
         let own = (desc.Width as u32, desc.Height);
-        // With a wide output (`LARP_DISPLAY_WIDE`) the picture is the first
-        // plane's, the title's wide back buffer: a 16:9 plane over it (an
-        // interface of its own size, a video) is drawn into it
-        // (`crate::planes::record`), and never widens or heightens the
-        // picture (a 3840x2160 plane over 5120x1440 would make a 5120x2160
-        // one). Otherwise the selected output size, or the largest plane
-        // (`crate::output_mode`).
-        let (width, height) = if larp_core::display::wide().is_some() {
-            own
-        } else {
-            crate::output_mode::for_planes(own, over.iter().map(|p| (p.2, p.3)))
-        };
+        // The selected output size, or the largest plane (`crate::output_mode`).
+        let (width, height) = crate::output_mode::for_planes(own, over.iter().map(|p| (p.2, p.3)));
         if larp_core::NATIVE_OUTPUT.get() == Some(&own) {
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| println!("resolution     title presented a {}x{} primary plane", own.0, own.1));

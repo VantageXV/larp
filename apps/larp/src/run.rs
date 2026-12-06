@@ -185,33 +185,7 @@ pub fn run(
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
-    // `LARP_DISPLAY_WIDE=WxH`: the title's own output made wide (`crate::wide`);
-    // its scanout pool is then that of two wide buffers, and the settings'
-    // output size (`LARP_RESOLUTION`, `LARP_NATIVE_OUTPUT`, `resolution`) and
-    // its legacy 4K UI pool are left out (`larp_hle::settings` holds the
-    // title's at the wide size). It and upstream's native 3440x1440 output
-    // (`hooks::ultrawide_output`) patch the same places: only one runs, the
-    // wide one when both are asked.
-    if let Err(why) = larp_core::display::wide_asked() {
-        tracing::warn!("display: {why}");
-        println!("display        {why}");
-    }
-    if let Some(size) = larp_core::display::wide() {
-        if !crate::wide::prepare(&hash, image.base(), size, matches!(console, Console::SeriesS)) {
-            anyhow::bail!(
-                "LARP_DISPLAY_WIDE={}x{} could not be applied (see the line above); unset it to run at the title's own output",
-                size.0,
-                size.1
-            );
-        }
-        for var in ["LARP_RESOLUTION", "LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE"] {
-            if std::env::var_os(var).is_some() {
-                println!(
-                    "resolution     {var} is ignored: LARP_DISPLAY_WIDE sets the output (upstream's native output not patched)"
-                );
-            }
-        }
-    } else if let Some(res) = larp_hle::settings::requested_resolution() {
+    if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
         if matches!(res, (3440, 1440) | (5120, 1440)) {
             let legacy = if larp_hle::modules::d3d12x::virtual_hud() {
@@ -226,10 +200,7 @@ pub fn run(
             // SAFETY: the mapped image is live and no title thread has started.
             unsafe { crate::hooks::ultrawide_output(&hash, image.base(), series_s, res, legacy)? };
             let _ = larp_core::NATIVE_OUTPUT.set(res);
-            println!(
-                "resolution     native SDR display mode {}x{} (upstream's native output; LARP_DISPLAY_WIDE unset)",
-                res.0, res.1
-            );
+            println!("resolution     native SDR display mode {}x{}", res.0, res.1);
         } else {
             crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
         }

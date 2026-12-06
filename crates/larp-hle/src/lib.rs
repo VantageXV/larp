@@ -28,7 +28,6 @@ macro_rules! assert_layout {
     }};
 }
 
-pub mod display;
 pub mod firstperson;
 pub mod fov;
 mod host;

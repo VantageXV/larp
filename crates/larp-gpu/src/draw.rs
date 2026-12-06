@@ -5264,205 +5264,6 @@ impl State {
         }
     }
 
-    /// The width and height of the draw's one colour target (no others).
-    fn single_target_size(&self) -> Option<(u32, u32)> {
-        let &[target] = self.targets.as_slice() else {
-            return None;
-        };
-        let texture = crate::resource::host_resource(target as This)?;
-        // SAFETY: a live host resource, kept by the title's target.
-        let d = unsafe { texture.GetDesc() };
-        Some((u32::try_from(d.Width).ok()?, d.Height))
-    }
-
-    /// Whether the bound pipeline's one-triangle draw is the title's
-    /// interface composite: `Some(true)` by the title's hashes
-    /// (`crate::hudless::INTERFACE_COMPOSITE`, both among the stages),
-    /// `Some(false)` by its shape (`HostPipeline::over`) into a target of
-    /// the output's size, `None` for anything else. A shape fits more than
-    /// the composite (a layer blended inside the interface's own target), so
-    /// the target must be the output's size too. As VIctory-NVIDIA-RT's
-    /// `draw::State::interface_composite`.
-    fn interface_composite(&self, pipeline: &HostPipeline) -> Option<bool> {
-        let stock = crate::hudless::INTERFACE_COMPOSITE
-            .iter()
-            .all(|hash| pipeline.stages.iter().any(|stage| stage.shader.hash == *hash));
-        if stock {
-            return Some(true);
-        }
-        if !pipeline.over || pipeline.compute || pipeline.mesh {
-            return None;
-        }
-        (self.single_target_size() == Some(crate::dxgi::display_size())).then_some(false)
-    }
-
-    /// With a wide output (`LARP_DISPLAY_WIDE`, whose patches keep no legacy
-    /// interface surfaces): the frontend's last triangle is drawn in output
-    /// pixels, but some screens project it against the legacy 3840x2160
-    /// canvas; for that draw the viewport is the canvas, so the projection
-    /// lands on the output-sized target. Found as `interface_band` finds it.
-    /// From VIctory-NVIDIA-RT (`native_frontend_viewport`, DexNom's).
-    fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
-        if larp_core::display::wide().is_none() || self.depth != 0 {
-            return None;
-        }
-        let [viewport] = self.viewports.as_slice() else {
-            return None;
-        };
-        let (out_w, out_h) = crate::dxgi::display_size();
-        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, out_w as f32, out_h as f32) {
-            return None;
-        }
-        let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
-        self.interface_composite(pipeline)?;
-        let Root::Table(table) = self.roots_ref(false).first()? else {
-            return None;
-        };
-        let View::Constant(address, 480) = crate::descriptor::view(table.checked_add(64)?)? else {
-            return None;
-        };
-        let mut matrix = [0u8; 64];
-        if !crate::host::read_into(address.checked_add(64)? as *const u8, &mut matrix) {
-            return None;
-        }
-        #[rustfmt::skip]
-        let legacy_projection: [f32; 16] = [
-            2.0 / 3840.0, 0.0, 0.0, 0.0,
-            0.0, -2.0 / 2160.0, 0.0, 0.0,
-            0.0, 0.0, -1.0, 0.0,
-            -1.0, 1.0, 0.0, 1.0,
-        ];
-        if !matrix.chunks_exact(4).zip(legacy_projection).all(|(word, expected)| {
-            f32::from_le_bytes([word[0], word[1], word[2], word[3]]) == expected
-        }) {
-            return None;
-        }
-        static FIRST: std::sync::Once = std::sync::Once::new();
-        FIRST.call_once(|| tracing::info!("display: the frontend's legacy 4K projection drawn on the wide target"));
-        Some(D3D12_VIEWPORT { Width: 3840.0, Height: 2160.0, ..*viewport })
-    }
-
-    /// With a wide output and the interface kept at its aspect
-    /// (`larp_core::display::ui_band`, `LARP_UI_LETTERBOX`): where the
-    /// title's interface composite (one triangle over the presented
-    /// texture) goes: the band's left edge, its width and the scissor for
-    /// the draw (the title's own rect cut to the band); `None` for any
-    /// other draw. As VIctory-NVIDIA-RT's `interface_band`.
-    fn interface_band(&self) -> Option<(u32, u32, RECT)> {
-        static BAND: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
-        let (left, band) = (*BAND.get_or_init(|| {
-            larp_core::display::wide()?;
-            let (w, h) = crate::dxgi::display_size();
-            larp_core::display::ui_band(w, h)
-        }))?;
-        if self.depth != 0 {
-            return None;
-        }
-        let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
-        let (w, h) = crate::dxgi::display_size();
-        let stock = self.interface_composite(pipeline)?;
-        self.name_taken(pipeline, stock, w, h);
-        let placed = match (self.viewports.as_slice(), self.scissors.first()) {
-            ([viewport], Some(title))
-                if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height)
-                    == (0.0, 0.0, w as f32, h as f32) =>
-            {
-                Some(title)
-            }
-            _ => None,
-        };
-        let Some(title) = placed else {
-            static WHY: std::sync::Once = std::sync::Once::new();
-            WHY.call_once(|| {
-                let first = self.viewports.first();
-                tracing::warn!(
-                    viewports = self.viewports.len(),
-                    scissors = self.scissors.len(),
-                    x = first.map(|v| v.TopLeftX),
-                    y = first.map(|v| v.TopLeftY),
-                    width = first.map(|v| v.Width),
-                    height = first.map(|v| v.Height),
-                    output = ?(w, h),
-                    "display: the interface composite is not placed in the middle: its viewport is not the whole output, or the title set no scissor"
-                )
-            });
-            return None;
-        };
-        let scissor = RECT {
-            left: title.left.max(left as i32),
-            top: title.top.max(0),
-            right: title.right.min((left + band) as i32),
-            bottom: title.bottom.min(h as i32),
-        };
-        // A title rect wholly outside the band is collapsed to empty, not inverted.
-        let scissor = RECT { right: scissor.right.max(scissor.left), bottom: scissor.bottom.max(scissor.top), ..scissor };
-        static FIRST: std::sync::Once = std::sync::Once::new();
-        FIRST.call_once(|| {
-            tracing::info!(
-                left,
-                band,
-                output = ?(w, h),
-                title_scissor = ?[title.left, title.top, title.right, title.bottom],
-                "display: the interface composite is drawn in the middle of the wide picture"
-            )
-        });
-        Some((left, band, scissor))
-    }
-
-    /// Says once per pipeline (eight at most) that `interface_band` took it
-    /// for the interface composite, by hash (`stock`) or by shape, with the
-    /// target it draws into.
-    fn name_taken(&self, pipeline: &HostPipeline, stock: bool, w: u32, h: u32) {
-        static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
-        let key = std::ptr::from_ref(pipeline) as usize;
-        {
-            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-            if seen.len() >= 8 || seen.contains(&key) {
-                return;
-            }
-            seen.push(key);
-        }
-        let viewports: Vec<_> = self.viewports.iter().map(|v| (v.TopLeftX, v.TopLeftY, v.Width, v.Height)).collect();
-        tracing::info!(
-            pipeline = %pipeline.name,
-            by_hash = stock,
-            target = ?self.single_target_size(),
-            output = ?(w, h),
-            viewports = ?viewports,
-            scissors = self.scissors.len(),
-            "display: a one-triangle draw is taken for the interface composite (LARP_UI_LETTERBOX): by the title's hashes, or by its shape (premultiplied over, one output-sized target)"
-        );
-    }
-
-    /// The viewport (and, in the band, the scissor) for the title's
-    /// one-triangle frontend draw on a wide output: the legacy-canvas
-    /// viewport of `native_frontend_viewport`, narrowed into the band of
-    /// `interface_band` when that applies. The triangle spans its whole
-    /// viewport and carries its own uv, so the narrowed viewport puts the
-    /// whole 16:9 interface in the band; the scissor keeps the oversized
-    /// triangle out of the sides, which keep the world. As
-    /// VIctory-NVIDIA-RT's `frontend_place`.
-    fn frontend_place(&self) -> Option<(D3D12_VIEWPORT, Option<RECT>)> {
-        larp_core::display::wide()?;
-        let hacked = self.native_frontend_viewport();
-        let Some((left, band, scissor)) = self.interface_band() else {
-            return hacked.map(|v| (v, None));
-        };
-        let (w, _) = crate::dxgi::display_size();
-        let (base, width) = match hacked {
-            // The legacy projection clips past x = 3840: on a wider output
-            // the plain viewport, the band spanning the whole clip range.
-            Some(_) if w > 3840 => {
-                static WIDE: std::sync::Once = std::sync::Once::new();
-                WIDE.call_once(|| tracing::info!(w, "display: the legacy 4K projection on a wider output: drawn without the canvas viewport"));
-                (self.viewports[0], band as f32)
-            }
-            Some(canvas) => (canvas, canvas.Width * band as f32 / w as f32),
-            None => (self.viewports[0], band as f32),
-        };
-        Some((D3D12_VIEWPORT { TopLeftX: left as f32, Width: width, ..base }, Some(scissor)))
-    }
-
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
         if compute {
             &self.compute
@@ -6855,20 +6656,17 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let recorded =
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
-            // A wide output (`LARP_DISPLAY_WIDE`): the interface composite
-            // placed in its band; upstream's native output
-            // (`LARP_RESOLUTION=3440x1440`, never both): its live HUD layout
-            // (`hud_layout`), else the frontend's legacy projection on its
-            // canvas. The wide path is authoritative when it is set.
-            let hud = if larp_core::display::wide().is_some() { None } else { self.hud_viewport() };
+            // Upstream's native output (`LARP_RESOLUTION=3440x1440`): its live
+            // HUD layout (`hud_layout`), else the frontend's legacy projection
+            // on its canvas.
+            let hud = self.hud_viewport();
             if let Some(viewport) = hud {
                 self.set_hud_scissors(list, viewport);
             }
             let frontend = if let Some(viewport) = hud {
-                Some((viewport, None))
+                Some((viewport, None::<RECT>))
             } else if count == 3 && instances == 1 {
-                self.frontend_place()
-                    .or_else(|| self.native_output_frontend_viewport().map(|v| (v, None)))
+                self.native_output_frontend_viewport().map(|v| (v, None))
             } else {
                 None
             };
@@ -6996,8 +6794,7 @@ impl State {
     }
 
     /// Draw the legacy frontend projection on its authored canvas (Darner / DexNom),
-    /// for upstream's native output (`larp_core::NATIVE_OUTPUT`); the wide
-    /// output's own is [`Self::native_frontend_viewport`].
+    /// for upstream's native output (`larp_core::NATIVE_OUTPUT`).
     fn native_output_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
         let &(width, height) = larp_core::NATIVE_OUTPUT.get()?;
         if self.depth != 0 {

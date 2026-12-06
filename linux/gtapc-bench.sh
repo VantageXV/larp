@@ -30,7 +30,7 @@
 #     leaving ~140 s of boat gameplay), or HARD s after launch if the world never starts, or
 #     when the game exits by itself.
 #
-# Defaults (override in the env): WIDE=1 MUTE=1 LARP_CARD_TIMES=phases (timestamps at render phases only, <0.5 ms;
+# Defaults (override in the env): MUTE=1 LARP_CARD_TIMES=phases (timestamps at render phases only, <0.5 ms;
 #   LARP_CARD_TIMES=1 for the full per-pipeline detail, ~12 ms/frame of its own) CONSOLE=series-x (gtapc.sh's),
 #   input script INPUT_SCRIPT=runtime/larp/press-a-boot.txt (copied into testdata; one A at 12 s script time: Continue on the menu),
 #   STOP=420 HARD=1800 WORLD_TIMEOUT=1200 (s after launch; a first boot of a build can hold the menu for minutes making pipelines) SHOT_EVERY=30 SHOT_WIDTH=1280,
@@ -88,7 +88,7 @@ cp -a "$LIVE/menu_style.ini" "$TD/menu_style.ini"
 { cat "$LARP_HOME/settings-seriesx.ini"; printf 'language = en\nhud_placement = screen edges\nhud_scale = 50%%\n'; } > "$TD/settings.ini"
 
 # The game's env: the bench defaults, then whatever the caller set.
-export WIDE=${WIDE:-1} MUTE=${MUTE:-1} LARP_CARD_TIMES=${LARP_CARD_TIMES:-phases}
+export MUTE=${MUTE:-1} LARP_CARD_TIMES=${LARP_CARD_TIMES:-phases}
 # The game sees only the dirs run.sh hands pressure-vessel (data, cache, prefix, game, repo): the log and the
 # input script live in the test dir; play.log in the run dir links to it until the run ends, then is a copy.
 cp "${INPUT_SCRIPT:-$LARP_HOME/press-a-boot.txt}" "$TEST/input.txt"
@@ -108,8 +108,8 @@ EXE=$REPO/target/x86_64-pc-windows-msvc/${PROFILE:-release}/larp.exe
   echo "larp.exe=$(stat -c '%y %s' "$EXE" 2>/dev/null) sha256=$(sha256sum "$EXE" 2>/dev/null | cut -c1-16)"
   echo "drawn-pipelines.txt before: $(stat -c '%y %s' "$DRAWN" 2>/dev/null || echo absent)"
   echo "load: $(cut -d' ' -f1-3 /proc/loadavg)"
-  echo "--- env (LARP_/WIDE/MUTE/CONSOLE/FOV/VKD3D/DXVK/__GL/PROTON/WINE)"
-  env | grep -E '^(LARP_|WIDE|MUTE|CONSOLE|FOV|PROFILE|SYNC|VKD3D_|DXVK_|__GL_|PROTON|WINE)' | sort
+  echo "--- env (LARP_/MUTE/CONSOLE/FOV/VKD3D/DXVK/__GL/PROTON/WINE)"
+  env | grep -E '^(LARP_|MUTE|CONSOLE|FOV|PROFILE|SYNC|VKD3D_|DXVK_|__GL_|PROTON|WINE)' | sort
   echo "--- gtapc.sh --print-env"
   "$REPO/linux/gtapc.sh" --print-env 2>&1 || true
 } > "$RUN/env.txt"

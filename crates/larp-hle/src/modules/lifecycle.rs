@@ -206,16 +206,6 @@ fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32,
         tracing::info!(width, height, to = ?rect, "title window placed by LARP_WINDOW_RECT");
         return rect;
     }
-    // A wide output (`LARP_DISPLAY_WIDE`) without a placement: the whole
-    // primary monitor, which the wide picture is made for.
-    if parent.is_null() && larp_core::display::wide().is_some() {
-        // SAFETY: plain queries.
-        let (sw, sh) = unsafe { (wm::GetSystemMetrics(wm::SM_CXSCREEN), wm::GetSystemMetrics(wm::SM_CYSCREEN)) };
-        if sw > 0 && sh > 0 {
-            tracing::info!(width, height, to = ?(0, 0, sw, sh), "title window: the whole monitor (LARP_DISPLAY_WIDE)");
-            return (0, 0, sw, sh);
-        }
-    }
     let mut area = RECT::default();
     // SAFETY: `area` receives the primary monitor's work area.
     let known =

@@ -22,7 +22,6 @@ mod run;
 mod shader;
 mod subrender;
 mod translate;
-mod wide;
 mod ziplogs;
 
 use std::path::PathBuf;
