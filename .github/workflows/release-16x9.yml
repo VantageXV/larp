@@ -1,0 +1,78 @@
+name: Release (larp-fast 16:9)
+
+# Builds larp.exe and its replacement shaders on Windows and packages them the
+# way upstream larp ships a FULL release: upstream's latest NVIDIA FULL zip
+# (launch scripts, options.ini, bin\ runtime files) with bin\larp.exe and
+# bin\shader-replace\ swapped for this build's. The release is created as a
+# DRAFT; it is published by hand after a check.
+#
+# Run it by pushing a tag `v*-16x9*`, or from the Actions tab.
+
+on:
+  push:
+    tags: ['v*-16x9*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to create (e.g. v1.2.0-16x9.1)
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    if: github.repository != 'gamingwithhomie/larp'
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build larp.exe and the replacement shaders
+        run: cargo build --release -p larp
+
+      - name: Fetch upstream's latest NVIDIA FULL package
+        shell: pwsh
+        run: |
+          $rel = gh release view --repo gamingwithhomie/larp --json tagName,assets | ConvertFrom-Json
+          $asset = $rel.assets | Where-Object { $_.name -match 'FULL' -and $_.name -match 'nvidia' -and $_.name -like '*.zip' } | Select-Object -First 1
+          if (-not $asset) {
+            $asset = $rel.assets | Where-Object { $_.name -match 'FULL' -and $_.name -notmatch 'amd' -and $_.name -like '*.zip' } | Select-Object -First 1
+          }
+          if (-not $asset) { throw "no FULL zip in upstream release $($rel.tagName): $($rel.assets.name -join ', ')" }
+          "UPSTREAM_TAG=$($rel.tagName)" >> $env:GITHUB_ENV
+          "UPSTREAM_ASSET=$($asset.name)" >> $env:GITHUB_ENV
+          gh release download $rel.tagName --repo gamingwithhomie/larp --pattern $asset.name --dir upstream
+          Expand-Archive -Path "upstream/$($asset.name)" -DestinationPath upstream/unpacked
+
+      - name: Swap in this build
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem upstream/unpacked -Recurse -Filter larp.exe | Where-Object { $_.Directory.Name -eq 'bin' } | Select-Object -First 1
+          if (-not $exe) { throw "no bin\larp.exe in $env:UPSTREAM_ASSET" }
+          $bin = $exe.Directory.FullName
+          $root = $exe.Directory.Parent.FullName
+          Copy-Item target/release/larp.exe "$bin/larp.exe" -Force
+          if (Test-Path "$bin/shader-replace") { Remove-Item "$bin/shader-replace" -Recurse -Force }
+          Copy-Item target/shader-replace "$bin/shader-replace" -Recurse
+          # Nothing of anyone's install: no game path, saves, caches or logs.
+          foreach ($p in 'game-dir.txt', 'data', 'cache', 'logs') {
+            if (Test-Path "$root/$p") { Remove-Item "$root/$p" -Recurse -Force }
+          }
+          $name = "larp-$env:TAG-windows-nvidia-FULL.zip"
+          Compress-Archive -Path $root -DestinationPath $name
+          "PACKAGE=$name" >> $env:GITHUB_ENV
+          Get-ChildItem $root -Recurse -File | Measure-Object -Property Length -Sum | ForEach-Object { "files: $($_.Count), bytes: $($_.Sum)" }
+
+      - name: Create the draft release
+        shell: pwsh
+        run: |
+          $notes = @"
+          larp-fast's fixes, rendering at 16:9, on top of larp main ($(git rev-parse --short HEAD)).
+
+          Built from ${{ github.sha }} on windows-latest. Runtime files and launch scripts are upstream larp's $env:UPSTREAM_TAG package ($env:UPSTREAM_ASSET); bin\larp.exe and bin\shader-replace\ are this build's. No game files are included: point it at your own unpacked game with configure.cmd, then start series-x.cmd or series-s.cmd.
+          "@
+          gh release create $env:TAG $env:PACKAGE --draft --target ${{ github.sha }} --title "$env:TAG (larp-fast, 16:9)" --notes $notes
