@@ -28,7 +28,7 @@ jobs:
     runs-on: windows-latest
     env:
       CARGO_TERM_COLOR: always
-      TAG: ${{ github.event.inputs.tag || 'v1.2.0-16x9.1' }}
+      TAG: ${{ github.event.inputs.tag || 'v1.2.0-16x9.2' }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
@@ -60,6 +60,19 @@ jobs:
           Copy-Item target/release/larp.exe "$bin/larp.exe" -Force
           if (Test-Path "$bin/shader-replace") { Remove-Item "$bin/shader-replace" -Recurse -Force }
           Copy-Item target/shader-replace "$bin/shader-replace" -Recurse
+          # launch.ps1 clears every LARP_* variable it is started with, so
+          # LARP_OWNED reaches larp only through its own -Owned option
+          # (series-x.cmd -Owned <store ids>), set after that clearing.
+          $launch = "$bin/launch.ps1"
+          if (Test-Path $launch) {
+            $t = [IO.File]::ReadAllText($launch)
+            $param = 'param([switch]$Intro, [switch]$SeriesS)'
+            $clear = 'Get-ChildItem env:LARP_* | ForEach-Object { Remove-Item "env:$($_.Name)" }'
+            if (-not $t.Contains($param) -or -not $t.Contains($clear)) { throw "launch.ps1 changed upstream: add -Owned by hand" }
+            $t = $t.Replace($param, 'param([switch]$Intro, [switch]$SeriesS, [string]$Owned)')
+            $t = $t.Replace($clear, $clear + "`r`n# -Owned: store ids of add-ons you own on your own Xbox account (comma-separated), as LARP_OWNED.`r`nif (`$Owned) { `$env:LARP_OWNED = `$Owned }")
+            [IO.File]::WriteAllText($launch, $t)
+          }
           # Nothing of anyone's install: no game path, saves, caches or logs.
           foreach ($p in 'game-dir.txt', 'data', 'cache', 'logs') {
             if (Test-Path "$root/$p") { Remove-Item "$root/$p" -Recurse -Force }
@@ -76,5 +89,7 @@ jobs:
           larp-fast's fixes, rendering at 16:9, on top of larp main ($(git rev-parse --short HEAD)).
 
           Built from ${{ github.sha }} on windows-latest. Runtime files and launch scripts are upstream larp's $env:UPSTREAM_TAG package ($env:UPSTREAM_ASSET); bin\larp.exe and bin\shader-replace\ are this build's. No game files are included: point it at your own unpacked game with configure.cmd, then start series-x.cmd or series-s.cmd.
+
+          Add-ons you own on your own Xbox account (LARP_OWNED, as in upstream PR #1503): start with their store ids, e.g. ``series-x.cmd -Owned 9PN4LLBR8RCH`` for the Ultimate Edition Upgrade. Unset, no add-ons are licensed.
           "@
           gh release create $env:TAG $env:PACKAGE --draft --target ${{ github.sha }} --title "$env:TAG (larp-fast, 16:9)" --notes $notes
