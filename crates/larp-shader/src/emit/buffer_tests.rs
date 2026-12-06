@@ -868,11 +868,6 @@ mod gpu {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
-    /// SOP2 `op sdst, src0, src1`.
-    const fn sop2(op: u8, sdst: u8, src0: u8, src1: u8) -> u32 {
-        (0b10u32 << 30) | (op as u32 & 0x7F) << 23 | (sdst as u32 & 0x7F) << 16 | (src1 as u32) << 8 | src0 as u32
-    }
-
     /// VOP2 `op vdst, src0, vsrc1`.
     const fn vop2(op: u8, vdst: u8, src0: u16, vsrc1: u8) -> u32 {
         (op as u32 & 0x3F) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)

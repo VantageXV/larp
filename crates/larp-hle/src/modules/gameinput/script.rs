@@ -384,6 +384,8 @@ mod tests {
         Scripted {
             host: Box::new(NoPad),
             started: Instant::now(),
+            held: Duration::ZERO,
+            polled: Instant::now(),
             pending: parse(text).unwrap(),
             buttons: 0,
             releases: Vec::new(),
