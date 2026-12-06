@@ -6,11 +6,13 @@ name: Release (larp-fast 16:9)
 # bin\shader-replace\ swapped for this build's. The release is created as a
 # DRAFT; it is published by hand after a check.
 #
-# Run it by pushing a tag `v*-16x9*`, or from the Actions tab.
+# Run it by pushing to the `release-16x9` branch (the tag is named from
+# RELEASE_TAG below), or from the Actions tab with a tag of your choice. The
+# tag itself is made when the draft is published.
 
 on:
   push:
-    tags: ['v*-16x9*']
+    branches: [release-16x9]
   workflow_dispatch:
     inputs:
       tag:
@@ -26,7 +28,7 @@ jobs:
     runs-on: windows-latest
     env:
       CARGO_TERM_COLOR: always
-      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      TAG: ${{ github.event.inputs.tag || 'v1.2.0-16x9.1' }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
