@@ -171,6 +171,11 @@ impl PadActivity {
 
     fn gone(&self, slot: usize) { self.0[slot].store(0, Ordering::Relaxed); }
 
+    /// A connected pad pressed something in the last 300 ms.
+    fn any_active(&self, now: u64) -> bool {
+        self.0.iter().any(|until| now < until.load(Ordering::Relaxed))
+    }
+
     fn maps_keys(&self, mode: mouse::ControlsMode, ever_used: bool, now: u64) -> bool {
         match mode {
             mouse::ControlsMode::Auto => !self.0.iter().any(|until| now < until.load(Ordering::Relaxed)),
@@ -185,6 +190,12 @@ static ACTIVITY: PadActivity = PadActivity::new();
 
 fn maps_keys() -> bool {
     ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
+}
+
+/// A host pad is in use (pressed something in the last 300 ms), whatever
+/// `LARP_CONTROLS` says: the map's cursor is then the pad's, not the mouse's.
+pub(crate) fn pad_active() -> bool {
+    ACTIVITY.any_active(now())
 }
 
 #[cfg(test)]

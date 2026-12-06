@@ -17,6 +17,7 @@ pub mod native;
 pub mod resource;
 pub mod spill;
 pub mod structure;
+pub mod wide_tiles;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
@@ -52,16 +53,20 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("dxil.rs"),
         include_str!("emit/alike.rs"),
         include_str!("emit/bitcode.rs"),
+        include_str!("emit/bitcode/facts.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/pairs.rs"),
         include_str!("emit/buffer_tests.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/counted.rs"),
+        include_str!("emit/f16_tests.rs"),
         include_str!("emit/halves.rs"),
         include_str!("emit/host.rs"),
         include_str!("emit/intersect.rs"),
         include_str!("emit/lower.rs"),
+        include_str!("emit/lower/perm.rs"),
+        include_str!("emit/lower/fp16.rs"),
         include_str!("emit/made.rs"),
         include_str!("emit/mod.rs"),
         include_str!("emit/own_bits.rs"),
@@ -73,6 +78,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/threading.rs"),
         include_str!("emit/validator.rs"),
         include_str!("emit/wave.rs"),
+        include_str!("emit/xslots.rs"),
         include_str!("gfx10/fields.rs"),
         include_str!("gfx10/mod.rs"),
         include_str!("gfx10/opcodes.rs"),
@@ -84,6 +90,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("resource.rs"),
         include_str!("spill.rs"),
         include_str!("structure.rs"),
+        include_str!("wide_tiles.rs"),
     ]
 }
 
@@ -92,6 +99,14 @@ pub fn sources() -> &'static [&'static str] {
 pub const SWITCHES: &[&str] = &[
     "LARP_LOOP_REPORT",
     "LARP_MESH_EDGE_FLAGS",
+    "LARP_SHADER_LEGACY_MUL",
+    "LARP_MESH_LS32",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
+    "LARP_SHADER_SMEM_VEC",
+    "LARP_SHADER_TABLE_CBV",
+    "LARP_SHADER_TABLE_NEAR",
+    "LARP_W32_BARRIER_OPT",
+    "LARP_W64_XCHG_DB",
+    "LARP_W64_XCHG_MERGE",
 ];

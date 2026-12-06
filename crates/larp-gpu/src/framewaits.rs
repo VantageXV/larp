@@ -310,6 +310,13 @@ fn sleeps(frames: f64) {
     );
 }
 
+/// The ms per frame the title's threads spent inside `call` since the
+/// last report, without taking the sum (for the `card cpu:` row of
+/// [`crate::cardzones::report`], which comes first).
+pub(crate) fn call_ms(call: Call, frames: f64) -> f64 {
+    IN[call as usize][1].load(Relaxed) as f64 / 1e3 / frames
+}
+
 /// Behind the report of the card's time: the sums here since the last
 /// report, `frames` being the frames of that time.
 pub(crate) fn report(frames: f64) {

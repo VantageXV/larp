@@ -40,6 +40,24 @@ pub(crate) fn active() -> bool {
         && (EDGES.load(Ordering::Relaxed) || f32::from_bits(SCALE.load(Ordering::Relaxed)) != 1.0)
 }
 
+/// The largest virtual stage, in pixels: 7680x4320, the centered stage at 50%.
+/// The title sizes its UI surfaces from the stage and its UI allocator asserts
+/// past 2 GiB (`0x80000003`): screen edges at 5120x1440 and 50% asked for
+/// 15360x4320 and stopped the game there.
+const MAX_STAGE_PIXELS: f64 = 7680.0 * 4320.0;
+
+/// `scale`, raised as far as the stage needs to stay within [`MAX_STAGE_PIXELS`]
+/// (the layout then shrinks only as far as fits).
+pub(crate) fn effective_scale((width, height): (u32, u32), edges: bool, scale: f32) -> f32 {
+    if width == 0 || height == 0 || !scale.is_finite() {
+        return scale;
+    }
+    let aspect = if edges { f64::from(width) / f64::from(height) } else { 16.0 / 9.0 };
+    // Stage pixels at scale s: aspect * (2160 / s)^2.
+    let least = 2160.0 * (aspect / MAX_STAGE_PIXELS).sqrt();
+    scale.max(least as f32)
+}
+
 /// Virtual dimensions used for layout. A larger virtual surface makes the
 /// authored UI proportionally smaller when the title maps it to the output.
 /// The centered mode uses the 16:9 authored stage, while the edge mode
@@ -49,6 +67,7 @@ pub(crate) fn virtual_size(output: (u32, u32), edges: bool, scale: f32) -> Optio
     if width == 0 || height == 0 || !scale.is_finite() || !(0.5..=1.5).contains(&scale) {
         return None;
     }
+    let scale = effective_scale(output, edges, scale);
     let base_height = 2160.0_f64 / f64::from(scale);
     let base_width = if edges {
         base_height * f64::from(width) / f64::from(height)
@@ -83,8 +102,8 @@ pub(crate) fn viewport(
     let &(width, height) = larp_core::NATIVE_OUTPUT.get()?;
     let (stage_width, stage_height) = virtual_size((width, height), false, 1.0)?;
     let ratio = (height as f32 * stage_width as f32) / (width as f32 * stage_height as f32);
-    let scale = if minimap { f32::from_bits(SCALE.load(Ordering::Relaxed)) } else { 1.0 };
     let edges = minimap && EDGES.load(Ordering::Relaxed);
+    let scale = if minimap { effective_scale((width, height), edges, f32::from_bits(SCALE.load(Ordering::Relaxed))) } else { 1.0 };
     virtual_size((width, height), edges, scale)?;
     let left = if edges { 0.0 } else { 1920.0 * (1.0 - ratio) };
     Some(windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT {
@@ -111,5 +130,9 @@ mod tests {
         assert_eq!(virtual_size((0, 1440), true, 1.0), None);
         assert_eq!(virtual_size((3440, 1440), true, f32::NAN), None);
         assert_eq!(virtual_size((16384, 360), true, 0.5), None);
+        // Screen edges at 32:9 and 50%: held to the largest stage (the UI allocator stops at 2 GiB).
+        let (w, h) = virtual_size((5120, 1440), true, 0.5).unwrap();
+        assert!((w as f64) * (h as f64) <= 7680.0 * 4320.0 * 1.001, "{w}x{h}");
+        assert_eq!(virtual_size((3840, 2160), false, 0.5), Some((7680, 4320)));
     }
 }

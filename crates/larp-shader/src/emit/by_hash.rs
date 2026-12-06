@@ -343,6 +343,8 @@ pub(super) struct Lowering {
     pub ordered_views: bool,
     /// [`EXCHANGED_ADDS`].
     pub exchanged_adds: bool,
+    /// Table view containing a scalar unsigned UAV: user-data index and table dword.
+    pub uint_buffer: Option<(u8, u32)>,
 }
 
 /// The lowering details of the program in `c`.
@@ -360,6 +362,8 @@ fn lowering_of(h: u64) -> Lowering {
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
+        // CS_ShadowTileClassify accesses packed tile flags through R32_UINT.
+        uint_buffer: (h == 0x9991e29feaa26e3e).then_some((4, 480)),
     }
 }
 
@@ -375,6 +379,7 @@ thread_local! {
             own_barriers: None,
             ordered_views: false,
             exchanged_adds: false,
+            uint_buffer: None,
         }) };
 }
 
@@ -496,8 +501,9 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     // the lowering lists
     let l = lowering_of(h);
     if l != Lowering::default() {
-        let Lowering { alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds } =
-            l;
+        let Lowering {
+            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, uint_buffer,
+        } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
             f.bool(on);
@@ -511,6 +517,11 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         }
         f.bool(ordered_views);
         f.bool(exchanged_adds);
+        if let Some((user_data, dword)) = uint_buffer {
+            f.u64(8);
+            f.u64(u64::from(user_data));
+            f.u32(dword);
+        }
         any = true;
     }
     if idle_lds_reads_of(h) {
@@ -523,6 +534,22 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     }
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
+    // [`crate::wide_tiles`], in a run whose lists of screen tiles are wide (the code
+    // `patched_code` gives then)
+    if crate::wide_tiles::on() {
+        for p in program.iter().filter(|p| p.stage == crate::HwStage::Cs) {
+            let sites = crate::wide_tiles::sites(&p.code, p.wave64);
+            if !sites.is_empty() {
+                f.u64(8);
+                f.list(&sites, |f, s| {
+                    f.usize(s.at);
+                    f.u32(s.stock);
+                    f.u32(s.ours);
+                });
+                any = true;
+            }
+        }
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 

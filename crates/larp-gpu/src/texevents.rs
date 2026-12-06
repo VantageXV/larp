@@ -93,9 +93,9 @@
 //! held and installed under the lock afterwards, what was decided before
 //! decided again there ([`upload_then`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -214,23 +214,9 @@ fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprin
     for (start, count) in ranges {
         // (A next range starts on the placement alignment; the first at 0.)
         total = total.next_multiple_of(PLACEMENT);
-        let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
-        let mut rows = vec![0u32; count as usize];
-        let mut bytes = 0;
-        // SAFETY: outputs for `count` subresources.
-        unsafe {
-            host.device.GetCopyableFootprints(
-                d,
-                start,
-                count,
-                0,
-                Some(footprints.as_mut_ptr()),
-                Some(rows.as_mut_ptr()),
-                None,
-                Some(&mut bytes),
-            );
-        }
-        for (i, (mut footprint, rows)) in footprints.into_iter().zip(rows).enumerate() {
+        let kept = crate::host::copyable_footprints(&host.device, d, start, count);
+        let bytes = kept.3;
+        for (i, (mut footprint, rows)) in kept.0.iter().copied().zip(kept.1.iter().copied()).enumerate() {
             footprint.Offset += total;
             let sub = start + i as u32;
             let (mip, slice) = if three_d { (sub, 0) } else { (sub % mips, sub / mips) };
@@ -583,7 +569,7 @@ impl Hosted {
                 // SAFETY: plain queries on a live resource and device.
                 let (made, bytes) = unsafe {
                     let made = texture.GetDesc();
-                    (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
+                    (made, crate::texheap::allocation_size(&host.device, &made))
                 };
                 // What the footprints go by ([`footprints`]).
                 let d = &self.desc;
@@ -956,28 +942,96 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
-fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let work = move || {
-            crate::host::frame_thread();
-            for late in receive {
-                read_late(&late, false);
-            }
-        };
-        match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
-                None
+/// Parses `LARP_TEXTURE_WORKERS` (`1..=8`); defaults to `(logical / 4).clamp(2, 4)`
+/// so background texture streaming and drain bursts detile in parallel across
+/// multiple cores without oversubscribing title/GPU submission threads.
+fn parse_texture_workers(env_val: Option<&str>, logical_cpus: usize) -> usize {
+    if let Some(raw) = env_val
+        && let Ok(n) = raw.trim().parse::<usize>()
+    {
+        return n.clamp(1, 8);
+    }
+    (logical_cpus / 4).clamp(2, 4)
+}
+
+fn texture_worker_count() -> usize {
+    let env = std::env::var("LARP_TEXTURE_WORKERS").ok();
+    let logical = std::thread::available_parallelism().map_or(8, usize::from);
+    parse_texture_workers(env.as_deref(), logical)
+}
+
+struct WorkerQueues {
+    /// Drain-priority uploads pushed by `take()` (bypass `BOUND` upload cap).
+    high: VecDeque<Arc<Late>>,
+    /// Background uploads pushed by `send_late()` (respect `BOUND` upload cap).
+    normal: VecDeque<Arc<Late>>,
+}
+
+struct WorkerPool {
+    queues: Mutex<WorkerQueues>,
+    wake: Condvar,
+    workers: usize,
+}
+
+fn worker_pool() -> Option<&'static Arc<WorkerPool>> {
+    static POOL: OnceLock<Option<Arc<WorkerPool>>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let count = texture_worker_count();
+        let pool = Arc::new(WorkerPool {
+            queues: Mutex::new(WorkerQueues {
+                high: VecDeque::new(),
+                normal: VecDeque::new(),
+            }),
+            wake: Condvar::new(),
+            workers: count,
+        });
+        let mut spawned = 0usize;
+        for idx in 0..count {
+            let p = pool.clone();
+            let work = move || {
+                crate::host::frame_thread();
+                loop {
+                    let (late, by_drain) = {
+                        let mut q = p.queues.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(item) = q.high.pop_front() {
+                                break (item, true);
+                            }
+                            if let Some(item) = q.normal.pop_front() {
+                                break (item, false);
+                            }
+                            q = p.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    read_late(&late, by_drain);
+                }
+            };
+            match std::thread::Builder::new().name(format!("larp-textures-{idx}")).spawn(work) {
+                Ok(_) => spawned += 1,
+                Err(e) => {
+                    tracing::warn!(worker = idx, "texture events: failed to spawn texture worker: {e}");
+                }
             }
         }
-    });
-    if let Some(send) = thread {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
+        if spawned == 0 {
+            tracing::warn!("texture events: no texture worker threads available, drains read textures synchronously");
+            None
+        } else {
+            tracing::info!(workers = spawned, "texture events: parallel detile worker pool started");
+            Some(pool)
+        }
+    })
+    .as_ref()
+}
+
+/// Hands `late` to the texture worker pool, started at the first one. Without
+/// workers the drain reads it.
+fn send_late(late: &Arc<Late>) {
+    if let Some(pool) = worker_pool() {
+        let mut q = pool.queues.lock().unwrap_or_else(|e| e.into_inner());
+        q.normal.push_back(late.clone());
+        drop(q);
+        pool.wake.notify_one();
     }
 }
 
@@ -986,6 +1040,9 @@ struct Arena {
     data: *mut u8,
     used: u64,
 }
+// SAFETY: a live upload buffer's mapping; only the thread that cut a piece
+// writes it.
+unsafe impl Send for Arena {}
 
 #[derive(Default)]
 struct Queue {
@@ -1024,7 +1081,8 @@ enum Made {
 type Cut = (ID3D12Resource, u64, *mut u8);
 
 /// The upload memory `want` asks for. Called with no lock held: a creation
-/// is a driver call.
+/// is a driver call. An arena is a spare one made ahead ([`spare_arena`])
+/// when there is one.
 fn make_upload(want: Want) -> Option<Made> {
     let host = crate::host::host()?;
     Some(match want {
@@ -1032,12 +1090,63 @@ fn make_upload(want: Want) -> Option<Made> {
             let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, len)?;
             Made::Own(buffer, data)
         }
-        Want::Arena => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, ARENA)?;
-            crate::host::name(&buffer, || "texture events' upload memory".into());
-            Made::Arena(Arena { buffer, data, used: 0 })
-        }
+        Want::Arena => match spare_arena() {
+            Some(arena) => Made::Arena(arena),
+            None => Made::Arena(new_arena(host)?),
+        },
     })
+}
+
+/// A new, empty arena.
+fn new_arena(host: &crate::host::Host) -> Option<Arena> {
+    let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, ARENA)?;
+    crate::host::name(&buffer, || "texture events' upload memory".into());
+    Some(Arena { buffer, data, used: 0 })
+}
+
+/// Arenas made ahead by a thread of their own (`larp-upload-arenas`), up
+/// to [`SPARE_ARENAS`] (`LARP_SPARE_ARENAS`, 4 by default; 0: none): a
+/// burst of uploads (a scene's place hands out thousands of loaded
+/// textures, the storage threads land hundreds of reads) takes them
+/// instead of making one on the thread that cuts, where every thread
+/// that found the arena full made one at once and all but one were let
+/// go (the arrest intro's hitch had the placing thread and the storage
+/// threads all inside the making).
+static SPARES: Mutex<Vec<Arena>> = Mutex::new(Vec::new());
+
+fn spare_arenas() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("LARP_SPARE_ARENAS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4))
+}
+
+/// A spare arena if there is one; the thread is told to make another.
+fn spare_arena() -> Option<Arena> {
+    static WAKE: OnceLock<Option<std::sync::mpsc::Sender<()>>> = OnceLock::new();
+    let want = spare_arenas();
+    if want == 0 {
+        return None;
+    }
+    let wake = WAKE.get_or_init(|| {
+        let (send, receive) = std::sync::mpsc::channel::<()>();
+        let work = move || {
+            loop {
+                while SPARES.lock().unwrap_or_else(|e| e.into_inner()).len() < want {
+                    let Some(host) = crate::host::host() else { return };
+                    let Some(arena) = new_arena(host) else { break };
+                    SPARES.lock().unwrap_or_else(|e| e.into_inner()).push(arena);
+                }
+                if receive.recv().is_err() {
+                    return;
+                }
+            }
+        };
+        std::thread::Builder::new().name("larp-upload-arenas".into()).spawn(work).ok().map(|_| send)
+    });
+    let taken = SPARES.lock().unwrap_or_else(|e| e.into_inner()).pop();
+    if let Some(wake) = wake {
+        let _ = wake.send(());
+    }
+    taken
 }
 
 impl Queue {
@@ -1094,8 +1203,23 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
             Err(want) => want,
         }
     };
+    // One arena made at a time: a thread that finds one made meanwhile
+    // cuts from it.
+    static ARENA_MAKING: Mutex<()> = Mutex::new(());
+    let making = matches!(want, Want::Arena).then(|| ARENA_MAKING.lock().unwrap_or_else(|e| e.into_inner()));
+    if making.is_some() {
+        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let q = g.get_or_insert_with(Queue::default);
+        if !may(q) {
+            return None;
+        }
+        if let Ok((cut, _)) = q.cut(len, None) {
+            return Some(then(q, cut));
+        }
+    }
     let made = make_upload(want)?;
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    drop(making);
     let q = g.get_or_insert_with(Queue::default);
     if !may(q) {
         drop(g);
@@ -3638,6 +3762,23 @@ pub(crate) fn take() -> Option<Drained> {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
             q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
         });
+        // On burst drains (>= 2 unread textures), wake the persistent detile
+        // worker pool to steal from the tail of `unread` while this thread
+        // drains from the head — reusing warm worker `READ` scratch buffers
+        // with zero thread-spawn overhead.
+        if unread.len() >= 2
+            && let Some(pool) = worker_pool()
+            && pool.workers >= 2
+        {
+            let mut q = pool.queues.lock().unwrap_or_else(|e| e.into_inner());
+            for late in unread[1..].iter().rev() {
+                if matches!(*late.state(), Bytes::Waiting) {
+                    q.high.push_back(late.clone());
+                }
+            }
+            drop(q);
+            pool.wake.notify_all();
+        }
         for late in &unread {
             read_late(late, true);
         }
@@ -4906,5 +5047,24 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod pack_b_texevents_tests {
+    use super::parse_texture_workers;
+
+    #[test]
+    fn texture_workers_defaults_and_clamping() {
+        assert_eq!(parse_texture_workers(None, 4), 2);
+        assert_eq!(parse_texture_workers(None, 8), 2);
+        assert_eq!(parse_texture_workers(None, 12), 3);
+        assert_eq!(parse_texture_workers(None, 16), 4);
+        assert_eq!(parse_texture_workers(None, 32), 4);
+        assert_eq!(parse_texture_workers(Some("0"), 16), 1);
+        assert_eq!(parse_texture_workers(Some("1"), 16), 1);
+        assert_eq!(parse_texture_workers(Some("6"), 16), 6);
+        assert_eq!(parse_texture_workers(Some("64"), 16), 8);
+        assert_eq!(parse_texture_workers(Some("invalid"), 16), 4);
     }
 }

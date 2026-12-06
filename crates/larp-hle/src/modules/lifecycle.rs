@@ -200,6 +200,22 @@ pub extern "system" fn CreateWindowExA(
 /// its proportions, and centred; what it shows is scaled to it (the swap
 /// chain stretches).
 fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
+    if parent.is_null()
+        && let Some(rect) = window_rect()
+    {
+        tracing::info!(width, height, to = ?rect, "title window placed by LARP_WINDOW_RECT");
+        return rect;
+    }
+    // A wide output (`LARP_DISPLAY_WIDE`) without a placement: the whole
+    // primary monitor, which the wide picture is made for.
+    if parent.is_null() && larp_core::display::wide().is_some() {
+        // SAFETY: plain queries.
+        let (sw, sh) = unsafe { (wm::GetSystemMetrics(wm::SM_CXSCREEN), wm::GetSystemMetrics(wm::SM_CYSCREEN)) };
+        if sw > 0 && sh > 0 {
+            tracing::info!(width, height, to = ?(0, 0, sw, sh), "title window: the whole monitor (LARP_DISPLAY_WIDE)");
+            return (0, 0, sw, sh);
+        }
+    }
     let mut area = RECT::default();
     // SAFETY: `area` receives the primary monitor's work area.
     let known =
@@ -213,6 +229,33 @@ fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32,
     let left = area.left + (area.right - area.left - w) / 2;
     let top = area.top + (area.bottom - area.top - h) / 2;
     (left, top, w, h)
+}
+
+/// `X,Y,WIDTH,HEIGHT`, all whole numbers, the size positive.
+fn parse_window_rect(value: &str) -> Option<(i32, i32, i32, i32)> {
+    let mut parts = value.split(',').map(|part| part.trim().parse::<i32>().ok());
+    let (x, y, width, height) = (parts.next()??, parts.next()??, parts.next()??, parts.next()??);
+    if parts.next().is_some() {
+        return None;
+    }
+    (width > 0 && height > 0).then_some((x, y, width, height))
+}
+
+/// `LARP_WINDOW_RECT=X,Y,WIDTH,HEIGHT`: the title's top-level window is made
+/// at exactly that place and size (desktop coordinates) instead of fitted and
+/// centred, e.g. pinned to one half of a wide monitor. The swap chain
+/// stretches to it (letterboxed when the shape differs). Borderless
+/// (`LARP_DISPLAY_MODE`, Alt+Enter) still fills the monitor.
+fn window_rect() -> Option<(i32, i32, i32, i32)> {
+    static RECT_SET: std::sync::OnceLock<Option<(i32, i32, i32, i32)>> = std::sync::OnceLock::new();
+    *RECT_SET.get_or_init(|| {
+        let value = std::env::var_os("LARP_WINDOW_RECT")?;
+        let parsed = value.to_str().and_then(parse_window_rect);
+        if parsed.is_none() {
+            tracing::warn!(?value, "ignoring invalid LARP_WINDOW_RECT; expected X,Y,WIDTH,HEIGHT");
+        }
+        parsed
+    })
 }
 
 /// `width` x `height` scaled down to fit `area`, or unchanged if it fits

@@ -151,6 +151,35 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
 }
 
 impl GraphicsState {
+    /// The state class a quad mask variant is foreseen by
+    /// (`super::make::quad_class_seen`, `super::precompile::make_pipelines`):
+    /// the render target formats and count, the depth format, the sample
+    /// count, the blend of each target and the depth test. The draws that
+    /// set the quad sample mask (fades and dithered foliage into the
+    /// G-buffer, as seen) are drawn into a few such classes; another
+    /// pipeline of the same class is likely to be drawn with the mask too.
+    /// Field by field: the descriptions' padding is not hashed.
+    pub(crate) fn quad_class(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let n = self.targets.NumRenderTargets.min(8);
+        n.hash(&mut h);
+        for f in &self.targets.RTFormats[..n as usize] {
+            f.0.hash(&mut h);
+        }
+        self.depth_format.0.hash(&mut h);
+        self.samples.Count.hash(&mut h);
+        let b = &self.blend;
+        (b.AlphaToCoverageEnable.0, b.IndependentBlendEnable.0).hash(&mut h);
+        for t in &b.RenderTarget[..(n as usize).max(1)] {
+            (t.BlendEnable.0, t.LogicOpEnable.0, t.SrcBlend.0, t.DestBlend.0, t.BlendOp.0).hash(&mut h);
+            (t.SrcBlendAlpha.0, t.DestBlendAlpha.0, t.BlendOpAlpha.0, t.LogicOp.0, t.RenderTargetWriteMask).hash(&mut h);
+        }
+        let d = &self.depth;
+        (d.DepthEnable.0, d.DepthWriteMask.0, d.DepthFunc.0, d.StencilEnable.0).hash(&mut h);
+        h.finish()
+    }
+
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers). Whether it took anything from it.
     ///
@@ -338,6 +367,12 @@ pub(crate) struct Stage {
     pub(crate) root_srvs: Vec<(u8, u32)>,
     /// Root UAVs: one-view tables.
     pub(crate) root_uavs: Vec<(u8, u32)>,
+    /// The root constant buffer views of tables' constant views
+    /// (`larp_shader::emit::HostShader::table_cbvs`): (title root parameter
+    /// of the table, dword of the view in it, the end of the bytes the
+    /// program reads there at fixed offsets, ours), view n at `b<TABLE_CBVS
+    /// + n>`.
+    pub(crate) table_cbvs: Vec<(u8, u32, u32, u32)>,
     /// The program walks structures by the sites table
     /// (`larp_shader::emit::sites::listed`) and binds no host structure
     /// view: what `crate::rt::walks_bound` is told of at each bind.
@@ -348,8 +383,9 @@ pub(crate) struct Stage {
     pub(crate) heap_structures: bool,
     /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
     pub(crate) quad: bool,
-    /// What a bind reads of the stage's program ([`Plan`]).
-    pub(crate) plan: Plan,
+    /// What a bind reads of the stage's program ([`Plan`]), shared across all
+    /// pipelines using the same translated shader.
+    pub(crate) plan: Arc<Plan>,
 }
 
 /// What a bind of a stage reads of its program alone, laid out once when
@@ -405,7 +441,7 @@ pub(crate) struct TablePlan {
 }
 
 impl Plan {
-    fn of(t: &Translated) -> Plan {
+    pub(super) fn of(t: &Translated) -> Plan {
         use larp_shader::RootType;
         use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
         let host = &t.host;
@@ -521,6 +557,12 @@ pub(crate) struct HostPipeline {
     /// (`larp_shader::emit::rect_list_gs`): its rectangle draws go out
     /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
+    /// One colour target blended premultiplied over what is there (source
+    /// one, destination one minus source alpha): the shape of the title's
+    /// interface composite, which `crate::draw` places in the middle of a
+    /// wide picture (`LARP_UI_LETTERBOX`) when its hashes are not the
+    /// known pair. Always false for compute and mesh.
+    pub(crate) over: bool,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
     /// Its depth, stencil, cull and blend state in short, for the frame
@@ -625,11 +667,12 @@ impl HostPipeline {
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
+                table_cbvs: Vec::new(),
                 walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                 heap_structures: crate::shader_replace::heap_structures(&shader.hash),
                 quad,
-                plan: Plan::of(translated),
+                plan: translated.plan(),
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
@@ -723,6 +766,29 @@ impl HostPipeline {
                     });
                 }
             }
+            // Tables' constant views read as root views, bound at their
+            // constants at each bind (`crate::draw`).
+            for (n, &(slot, dword)) in t.table_cbvs.iter().enumerate() {
+                // (What it reads at fixed offsets ends there: the bind makes
+                // sure the root view shows those bytes as the raw view did.)
+                let end = t
+                    .constant_reads
+                    .iter()
+                    .find(|r| (r.0, r.1) == (slot, dword))
+                    .map_or(larp_shader::emit::TABLE_CBV_REACH, |r| r.2);
+                stage.table_cbvs.push((slot, dword, end, params.len() as u32));
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: u32::from(larp_shader::emit::TABLE_CBVS) + n as u32,
+                            RegisterSpace: ROOT_CBV_SPACE,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
+            }
             for (n, s) in t.static_samplers.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter as i32),
@@ -742,12 +808,26 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
-            Ok(root) => root,
+        super::pins::note(&samplers);
+        let root_blob = match serialize_root_signature(&params, &samplers, compute.is_some()) {
+            Ok(blob) => blob,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
                 return None;
             }
+        };
+        let make_root = || match create_root_signature(&host.device, &root_blob) {
+            Ok(root) => Some(root),
+            Err(e) => {
+                tracing::warn!(error = %e, ?shaders, "host root signature: refused");
+                None
+            }
+        };
+        let code_slice = |i: usize| -> &[u8] {
+            stages
+                .get(i)
+                .and_then(|&(s, _, quad)| translation(s, quad))
+                .map_or(&[], |t| t.host.dxil.as_slice())
         };
         let code = |i: usize| {
             stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
@@ -759,13 +839,18 @@ impl HostPipeline {
             )
         };
         if compute.is_some() {
+            let name = super::blobs::name("compute", &root_blob, &[code_slice(0)], "");
+            // Only its blob's name is asked for (`super::blobs::naming`).
+            if super::blobs::naming_noted(&name) {
+                return None;
+            }
+            let root = make_root()?;
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
                 pRootSignature: unsafe { std::mem::transmute_copy(&root) },
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::blobs::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -798,6 +883,7 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
+                over: false,
                 state: String::new(),
                 samples: 1,
                 sample_mask: u32::MAX,
@@ -832,9 +918,15 @@ impl HostPipeline {
             let name = super::blobs::name(
                 "mesh triangles",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[code_slice(0), code_slice(1)],
                 &state,
             );
+            // Its blob is on disk: skip before allocating a D3D12 root signature
+            // (`super::blobs::unless_on_disk`).
+            if super::blobs::skip_if_on_disk(&name) {
+                return None;
+            }
+            let root = make_root()?;
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -860,6 +952,7 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
+                over: false,
                 state: String::new(),
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
@@ -881,6 +974,35 @@ impl HostPipeline {
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }
         }
+        // A pipeline with the geometry stage has a name of its own on
+        // disk; the others keep theirs.
+        let name = |gs: Option<&Vec<u8>>| match gs {
+            Some(gs) => super::blobs::name(
+                "graphics rectangles",
+                &root_blob,
+                &[code_slice(0), code_slice(1), &gs[..]],
+                &state,
+            ),
+            None => super::blobs::name(
+                "graphics",
+                &root_blob,
+                &[code_slice(0), code_slice(1)],
+                &state,
+            ),
+        };
+        let primary_name = name(rect_gs.as_ref());
+        // Only the blobs' names are asked for (`super::blobs::naming`): the
+        // name without the geometry stage too, which a refusal of it falls
+        // back to below.
+        if rect_gs.is_some() {
+            super::blobs::naming_noted(&name(None));
+        }
+        // Its blob is on disk: skip before allocating a D3D12 root signature
+        // and graphics PSO description (`super::blobs::unless_on_disk`).
+        if super::blobs::skip_if_on_disk(&primary_name) {
+            return None;
+        }
+        let root = make_root()?;
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
@@ -913,22 +1035,6 @@ impl HostPipeline {
             SampleDesc: g.samples,
             ..Default::default()
         };
-        // A pipeline with the geometry stage has a name of its own on
-        // disk; the others keep theirs.
-        let name = |gs: Option<&Vec<u8>>| match gs {
-            Some(gs) => super::blobs::name(
-                "graphics rectangles",
-                &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
-                &state,
-            ),
-            None => super::blobs::name(
-                "graphics",
-                &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
-                &state,
-            ),
-        };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
                 return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
@@ -946,7 +1052,7 @@ impl HostPipeline {
         // Before the host compiles it: a crash in the driver's compiler
         // leaves this line without the "made" line after it.
         tracing::trace!(?shaders, "host pipeline: creating");
-        let mut made = make(&desc, &name(rect_gs.as_ref()));
+        let mut made = make(&desc, &primary_name);
         if made.is_err() && super::blobs::passed_over() {
             // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
             return None;
@@ -989,6 +1095,10 @@ impl HostPipeline {
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
+            over: g.targets.NumRenderTargets == 1 && {
+                let b = &g.blend.RenderTarget[0];
+                b.BlendEnable.as_bool() && b.SrcBlend == D3D12_BLEND_ONE && b.DestBlend == D3D12_BLEND_INV_SRC_ALPHA
+            },
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
@@ -1232,21 +1342,23 @@ fn mesh_pipeline(
     }
 }
 
-/// The bytes of shader code (none for an absent stage).
-fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
-    if code.pShaderBytecode.is_null() {
-        return Vec::new();
-    }
-    // SAFETY: a translation's own bytes, alive while its shader is.
-    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
-}
-
-fn root_signature(
+/// A root signature made on `device`, with its serialized bytes
+/// (`pins` makes its own through this).
+pub(super) fn root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
 ) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+    let bytes = serialize_root_signature(params, samplers, compute)?;
+    Ok((create_root_signature(device, &bytes)?, bytes))
+}
+
+fn serialize_root_signature(
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    compute: bool,
+) -> windows::core::Result<Vec<u8>> {
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
@@ -1284,6 +1396,14 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        Ok(bytes.to_vec())
     }
+}
+
+fn create_root_signature(
+    device: &ID3D12Device,
+    bytes: &[u8],
+) -> windows::core::Result<ID3D12RootSignature> {
+    // SAFETY: `bytes` is a valid serialized versioned root signature blob.
+    unsafe { device.CreateRootSignature(0, bytes) }
 }

@@ -289,6 +289,54 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
     }
 }
 
+/// Lets the retail build's per-object tint lookup (`+0x50EB750`) give up
+/// when the object is not in the table. The title probes the table's
+/// 16-slot groups until it finds the key and never stops at an empty slot,
+/// so a missing key spins its render worker forever and no frame begins
+/// again. That happens when an object is still in a view's draw list after
+/// its entry was removed, as when the house repairs task completes. The
+/// probe's step to the next group (`+0x50EB9D1`) jumps to int3 padding
+/// (`+0x55E824D`), which returns through the function's own exit
+/// (`+0x50EB910`) if the group has an empty slot and steps on otherwise.
+/// The object then draws without its tint. Call before the title runs.
+pub fn tint_lookup_exit(blake3_hex: &str, base: usize) {
+    const STEP: usize = 0x050E_B9D1;
+    const CAVE: usize = 0x055E_824D;
+    const EXIT: usize = 0x050E_B910;
+    const LOOP: usize = 0x050E_B80F;
+    if blake3_hex != RETAIL_BUILD {
+        return;
+    }
+    let rel = |from_end: usize, to: usize| ((to as i64 - from_end as i64) as i32).to_le_bytes();
+    let mut cave = vec![
+        0x4C, 0x8D, 0x1C, 0xC0, // lea r11, [rax + rax*8]
+        0x49, 0xC1, 0xE3, 0x04, // shl r11, 4
+        0xC4, 0xA1, 0x7A, 0x6F, 0x0C, 0x1A, // vmovdqu xmm1, [rdx + r11]
+        0xC5, 0x79, 0xD7, 0xD9, // vpmovmskb r11d, xmm1: one bit per empty (0x80) slot
+        0x45, 0x85, 0xDB, // test r11d, r11d
+        0x0F, 0x85, // jne EXIT
+    ];
+    cave.extend(rel(CAVE + cave.len() + 4, EXIT));
+    cave.extend([0xFF, 0xC0, 0xE9]); // inc eax; jmp LOOP
+    cave.extend(rel(CAVE + cave.len() + 4, LOOP));
+    let padding = vec![0xCC; cave.len()];
+    let mut step = vec![0xE9];
+    step.extend(rel(STEP + 5, CAVE));
+    step.extend([0x90, 0x90]);
+    let stock_step = [0xFF, 0xC0, 0xE9, 0x37, 0xFE, 0xFF, 0xFF]; // inc eax; jmp LOOP
+    // SAFETY: verified retail build hash, and no title code runs yet; both
+    // writes check the exact stock bytes first, and the padding is written
+    // before the jump into it.
+    let placed = unsafe {
+        larp_loader::patch(base + CAVE, &padding, &cave)
+            .and_then(|()| larp_loader::patch(base + STEP, &stock_step, &step))
+    };
+    match placed {
+        Ok(()) => tracing::info!("hook: tint lookup returns on a missing key"),
+        Err(e) => tracing::warn!("hook: tint lookup not patched: {e}"),
+    }
+}
+
 #[cfg(test)]
 mod ui_pool_tests {
     use super::{SETTINGS_CAVE, settings_cave_bytes, ui_pool_bytes_for, ui_pool_bytes_for_layout};
@@ -983,12 +1031,14 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     result
 }
 
-/// In a build that is a profiler's client: detours the title's call of a
-/// render phase in the image at `base`, if it is a build we have it for,
-/// so the zones of the card's time are grouped by the phase whose work
-/// they are. Call before the title runs.
+/// In a build that is a profiler's client, or with the card's time summed
+/// (`LARP_CARD_TIMES`): detours the title's call of a render phase in the
+/// image at `base`, if it is a build we have it for, so the zones and sums
+/// of the card's time are grouped by the phase whose work they are
+/// (`card phase:` rows). Nothing is detoured otherwise. Call before the
+/// title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !larp_tracy::ON {
+    if !larp_tracy::ON && !larp_hle::cardzones::times() {
         return;
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
@@ -1060,6 +1110,12 @@ static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
+    // The first in-game tick: the loading screen is over and the world runs
+    // (the benchmark's clock, `linux/gtapc-bench.sh`, starts at this line).
+    static WORLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WORLD.load(Ordering::Relaxed) && !WORLD.swap(true, Ordering::Relaxed) {
+        tracing::info!("world starts: the title's first in-game tick");
+    }
     larp_hle::reflex::tick_begin();
     let result = original(state);
     larp_hle::reflex::tick_end();
@@ -2265,6 +2321,80 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     } {
         Ok(()) => tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva),
         Err(e) => tracing::warn!("hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing", f.rva),
+    }
+}
+
+/// The viewport's propagate as it was, the view mode's accessor and its
+/// offset (`larp_game::hooks::CameraFov`, `FirstPerson`), the frame's field
+/// of view's offset.
+static CAMERA_PROPAGATE: AtomicUsize = AtomicUsize::new(0);
+static CAMERA_VIEW_STATE: AtomicUsize = AtomicUsize::new(0);
+static CAMERA_VIEW_MODE_AT: AtomicUsize = AtomicUsize::new(0);
+static CAMERA_FOV_AT: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `CViewport::PropagateCameraFrame(viewport, frame)`: the
+/// frame's vertical field of view is scaled for the call (`larp_hle::fov`)
+/// and put back after it, so the viewport and everything made from it see
+/// the wider camera while the camera system keeps its own.
+extern "system" fn camera_propagate(viewport: usize, frame: usize) -> usize {
+    // SAFETY: the original, saved by the detour, of this signature (two
+    // pointers in, its byte result in al).
+    let original = unsafe { std::mem::transmute::<usize, extern "system" fn(usize, usize) -> usize>(CAMERA_PROPAGATE.load(Ordering::Acquire)) };
+    if frame == 0 || (larp_hle::fov::scale() - 1.0).abs() < 1e-4 {
+        return original(viewport, frame);
+    }
+    let fov = (frame + CAMERA_FOV_AT.load(Ordering::Relaxed)) as *mut f32;
+    let state_fn = CAMERA_VIEW_STATE.load(Ordering::Acquire);
+    let mode = (state_fn != 0)
+        .then(|| {
+            // SAFETY: the title's own accessor of the object holding the view mode, no arguments
+            // (`larp_game::hooks::FirstPerson`), on the title's game thread.
+            let state = unsafe { std::mem::transmute::<usize, extern "C" fn() -> usize>(state_fn) }();
+            // SAFETY: the live object the title's first-person test reads.
+            (state != 0).then(|| unsafe { ((state + CAMERA_VIEW_MODE_AT.load(Ordering::Relaxed)) as *const u32).read_unaligned() })
+        })
+        .flatten();
+    // SAFETY: the frame the title passes, whose field of view is an f32 at this offset.
+    let stock = unsafe { fov.read_unaligned() };
+    let Some(wide) = larp_hle::fov::scaled(stock, mode) else {
+        return original(viewport, frame);
+    };
+    // SAFETY: as above; the camera system's frame, read by this call on this thread.
+    unsafe { fov.write_unaligned(wide) };
+    let result = original(viewport, frame);
+    // SAFETY: as above.
+    unsafe { fov.write_unaligned(stock) };
+    result
+}
+
+/// Detours the title's viewport propagate in the image at `base`, if it is
+/// a build we have it for: the `fov` option (the settings file, the menu's
+/// row, `LARP_FOV`) then widens the cameras. Call before the title runs.
+pub fn camera_fov(blake3_hex: &str, base: usize) {
+    let Some(h) = larp_game::hooks::hooks(blake3_hex) else {
+        tracing::warn!("hook: none for this build (viewport propagate): the fov option does nothing");
+        return;
+    };
+    let Some(p) = h.camera_fov.as_ref() else {
+        tracing::warn!("hook: none for this build (viewport propagate): the fov option does nothing");
+        return;
+    };
+    if let Some(fp) = h.first_person.as_ref() {
+        CAMERA_VIEW_STATE.store(base + fp.view_state, Ordering::Release);
+        CAMERA_VIEW_MODE_AT.store(fp.view_mode_at, Ordering::Release);
+    }
+    CAMERA_FOV_AT.store(p.fov_at, Ordering::Release);
+    let f = &p.propagate;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet; the detour compares the displaced bytes with the stock ones.
+    match unsafe {
+        larp_loader::detour(base + f.rva, f.entry, f.rip_relative, camera_propagate as *const () as usize, &CAMERA_PROPAGATE)
+    } {
+        Ok(()) => {
+            larp_hle::fov::hooked();
+            tracing::info!("hook: the viewport propagate at title+{:#x} (field of view x{:.2}, the fov option)", f.rva, larp_hle::fov::scale());
+        }
+        Err(e) => tracing::warn!("hook: the viewport propagate at title+{:#x} not placed: {e}; the fov option does nothing", f.rva),
     }
 }
 

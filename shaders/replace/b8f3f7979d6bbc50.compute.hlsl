@@ -103,6 +103,7 @@
 //   the console descriptors').
 // - The bounds kept above, for want of a bound in the listing.
 
+#include "tile_word.hlsli"
 #include "view_heap_layout.hlsli"
 
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };   // ud[1].x table 0 (dword 4), .y table 1 (dword 5), .z Other(260)
@@ -291,7 +292,7 @@ void main(uint3 group_id : SV_GroupID)
         uint fe = list_word(table1, 32u);
         uint fs = view_shift(fe);
         RWByteAddressBuffer fv = ResourceDescriptorHeap[min(fe, NULL_SLOT)];
-        uint value = (y << 8u) | x | (word << 16u);
+        uint value = TILE_WORD_XY(x, y) | (word << 16u);
         [unroll]
         for (uint c = 0u; c < 25u; c += 1u)     // 0x1108
         {

@@ -64,7 +64,7 @@
 //! Settles and the title's fence waits order the queues on the CPU: what
 //! they wait for has run.
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT};
+use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT};
 
 /// The host queue of the title's graphics queue, of the layer's own sends,
 /// presents and synchronous submissions.
@@ -72,14 +72,93 @@ pub(crate) const GRAPHICS: usize = 0;
 /// The host queue of the title's compute queues.
 pub(crate) const COMPUTE: usize = 1;
 
-/// The type of host queue [`COMPUTE`]. A second direct queue takes the
-/// host lists as they are made (all direct) and every resource state the
-/// layer moves textures to. A compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`)
-/// would need the compute queues' host lists and their preludes made of
-/// that type, and no move to or from a state of the graphics stages
-/// (targets, depth, pixel-shader reads) on them. The waits between the
+/// The type of host queue [`COMPUTE`]. By default a second direct queue:
+/// it takes the host lists as they are made (all direct) and every
+/// resource state the layer moves textures to, and on NVIDIA it shares
+/// the graphics engine with [`GRAPHICS`] (time-sliced, no overlap).
+///
+/// `LARP_COMPUTE_QUEUE=1` ([`split`]): a real compute queue
+/// (`D3D12_COMMAND_LIST_TYPE_COMPUTE`), which the card runs beside the
+/// graphics queue. The title's compute lists are then recorded into host
+/// lists of that type (`crate::allocators::COMPUTE`), with their preludes,
+/// lists behind, waits recorded again, the card copies' compare and the
+/// card times' read-back of that type too. What a compute list cannot
+/// hold (draws, clears of targets, copies of depth or multisampled
+/// textures, the depth twins' copies and passes, barriers with a layout of
+/// the graphics stages) goes into a direct part of the title's list
+/// (`crate::list` `to_direct`), which runs on [`GRAPHICS`]: behind
+/// everything sent to the compute queue before it, and the compute queue
+/// goes on behind it (`crate::queue`'s held runs, [`WHY_TITLE`]), so the
+/// title's compute queue keeps its order exactly. The waits between the
 /// queues are fence waits, which a compute queue takes as they are.
-pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_DIRECT;
+pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
+    if split() { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT }
+}
+
+/// `LARP_COMPUTE_QUEUE=1`: host queue [`COMPUTE`] is a compute queue
+/// ([`compute_type`]). Only with the flights sent ahead (`crate::host::late`,
+/// whose runs go to the host queue of their part) and two host queues.
+pub(crate) fn split() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var_os("LARP_COMPUTE_QUEUE").is_some_and(|v| v == "1");
+        let on = asked && crate::host::late() && !one();
+        if asked {
+            tracing::info!(
+                on,
+                "host queues: the title's compute queues on a compute-type host queue (LARP_COMPUTE_QUEUE=1){}",
+                if on { "" } else { "; not with LARP_GPU_TIMING or LARP_ONE_QUEUE" }
+            );
+        }
+        on
+    })
+}
+
+/// The kind of host list (`crate::allocators`) a title list of kind `kind`
+/// (`D3D12_COMMAND_LIST_TYPE`: 2 compute) records into.
+pub(crate) fn list_kind(kind: u32) -> usize {
+    if kind == 2 && split() { crate::allocators::COMPUTE } else { crate::allocators::DIRECT }
+}
+
+/// The kind of host list (`crate::allocators`) host queue `queue` runs.
+pub(crate) fn queue_list_kind(queue: usize) -> usize {
+    if queue == COMPUTE && split() { crate::allocators::COMPUTE } else { crate::allocators::DIRECT }
+}
+
+/// Since the last frame-rate line ([`take_parts`]): direct parts of the
+/// title's compute lists sent to [`GRAPHICS`], and the title calls that
+/// cut one (by [`DIRECT_WHY`]).
+static PARTS: [std::sync::atomic::AtomicU64; 1 + DIRECT_WHYS] = [const { std::sync::atomic::AtomicU64::new(0) }; 1 + DIRECT_WHYS];
+/// Why a title compute list's recording went to a direct part.
+pub(crate) const DIRECT_DRAW: usize = 0;
+pub(crate) const DIRECT_CLEAR: usize = 1;
+pub(crate) const DIRECT_COPY: usize = 2;
+pub(crate) const DIRECT_BARRIER: usize = 3;
+pub(crate) const DIRECT_QUERY: usize = 4;
+pub(crate) const DIRECT_RESOLVE: usize = 5;
+const DIRECT_WHYS: usize = 6;
+const DIRECT_WHY: [&str; DIRECT_WHYS] = ["draw", "clear", "copy", "barrier", "query", "resolve"];
+
+/// A title compute list's recording went to a direct part for `why`.
+pub(crate) fn direct_cut(why: usize) {
+    PARTS[1 + why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A direct part of a title compute list was sent to [`GRAPHICS`].
+pub(crate) fn direct_sent() {
+    PARTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The counts since the last call, as a log line's text (`None`: none).
+pub(crate) fn take_parts(frames: f64) -> Option<String> {
+    let n: Vec<u64> = PARTS.iter().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
+    if !split() || n.iter().all(|&c| c == 0) {
+        return None;
+    }
+    let f = frames.max(1.0);
+    let whys: Vec<String> = DIRECT_WHY.iter().zip(&n[1..]).map(|(w, c)| format!("{w} {:.1}", *c as f64 / f)).collect();
+    Some(format!("direct parts of compute lists per frame: sent {:.1}; cut by {}", n[0] as f64 / f, whys.join(", ")))
+}
 
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.

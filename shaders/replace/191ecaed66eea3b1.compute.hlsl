@@ -100,6 +100,7 @@
 // ---------------------------------------------------------------------------------------------------
 // Bindings: the translation's interface (README "Bindings").
 
+#include "tile_word.hlsli"
 #include "view_heap_layout.hlsli"
 
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };   // ud[1].x table 0, .y table 1, .w Other(260)
@@ -128,6 +129,7 @@ static const uint MAX_INDEX = 134217727u;     // and on a typed element index
 
 // The two group words of each exchange (one per console wave).
 groupshared uint wave_flags[8];
+groupshared uint tile_mark_flag;
 
 // ---------------------------------------------------------------------------------------------------
 // Views. A view is named by its table (0: user data 4, 1: user data 5) and the byte offset of its
@@ -142,7 +144,7 @@ uint list_word(uint t, uint b) { return table_lists.Load(((table_base(t) + b) >>
 uint view_shift(uint e) { return view_shifts.Load(min(e, 2097151u) << 2u); }
 
 ByteAddressBuffer heap_bab(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
-Buffer<float4> heap_buffer(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
+Buffer<uint> heap_buffer(uint i) { Buffer<uint> r = ResourceDescriptorHeap[i]; return r; }
 RWBuffer<float4> heap_rwbuffer(uint i) { RWBuffer<float4> r = ResourceDescriptorHeap[i]; return r; }
 Texture2D<float4> heap_texture(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
 Texture2DArray<float4> heap_texture_array(uint i) { Texture2DArray<float4> r = ResourceDescriptorHeap[i]; return r; }
@@ -181,7 +183,7 @@ uint view_dword(uint2 w, uint k) { return heap_bab(w.x).Load((w.y + k) << 2u); }
 static const uint STRIDE_0_260 = 48u, STRIDE_0_60 = 32u, STRIDE_0_1e0 = 32u, STRIDE_0_220 = 4u, STRIDE_1_e0 = 16u;
 
 // Typed views: table 0 +0xa0 (read), +0x780 (read and written).
-uint typed_x(uint e, uint i) { return asuint(heap_buffer(min(e, NULL_SLOT)).Load(min(i, MAX_INDEX)).x); }
+uint typed_x(uint e, uint i) { return heap_buffer(min(e, NULL_SLOT)).Load(min(i, MAX_INDEX)); }
 uint typed_rw_x(uint e, uint i) { return asuint(heap_rwbuffer(min(e, NULL_SLOT))[min(i, MAX_INDEX)].x); }
 void typed_rw_store(uint e, uint i, uint w) { heap_rwbuffer(min(e, NULL_SLOT))[min(i, MAX_INDEX)] = asfloat(uint4(w, w, w, w)); }
 
@@ -397,13 +399,14 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         uint k = (view_dword(w0, 0u) & 31u) << 3u;    // 0x98, 0xa0
         uint2 w1 = raw_const(e_1_20, sh_1_20, k);              // 0xa4
         uint tile = typed_rw_x(e_0_780, view_dword(w1, 0u) + group); // 0xb0, 0xb8
-        s87 = (tile & 0xffu) << 4u;                   // 0xc8, 0xe4: x of the tile's first pixel
-        s86 = ((tile >> 8u) & 0xffu) << 4u;           // 0xd0, 0xe0: its y
+        s87 = TILE_WORD_X(tile) << 4u;                // 0xc8, 0xe4: x of the tile's first pixel
+        s86 = TILE_WORD_Y(tile) << 4u;                // 0xd0, 0xe0: its y
         s85 = tile >> 16u;                            // 0xd8: the tile's flags
     }
 
     // The words of the two exchanges below, cleared before either is written.
     if (gi < 8u) wave_flags[gi] = 0u;
+    if (gi == 0u) tile_mark_flag = 0u;
     GroupMemoryBarrierWithGroupSync();
 
     if (live) {
@@ -6537,6 +6540,12 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
     // of the group; here the first lane of each host wave that holds such a thread writes it. ----
     bool mark = live && scc;
     if (WaveActiveAnyTrue(mark) && WaveIsFirstLane())
+    {
+        uint prev;
+        InterlockedOr(tile_mark_flag, 1u, prev);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if ((gi == 0u) && (tile_mark_flag != 0u))
     {
         uint2 wh = raw_const(e_1_80, sh_1_80, 0x44u);                          // 0x7dfc
         uint nx = (uint(asfloat(view_dword(wh, 0u))) + 15u) >> 4u;      // 0x7e08, 0x7e1c, 0x7e24

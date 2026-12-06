@@ -5,7 +5,8 @@
 //! ([`name`]: kind, root signature, the translated shaders' code, which
 //! changes when a translation does, and the graphics state), and handed
 //! back at creation as `D3D12_CACHED_PIPELINE_STATE`. A pipeline is
-//! written once, when it is made, and nothing written is written again.
+//! written when it is made, and again only when its blob did not serve
+//! a creation (`STALE`: compiled again, the new blob written over it).
 //!
 //! The host's pipeline library, which this replaced, is written whole at
 //! every save: 5.35 GB with the pipelines of earlier translations in it,
@@ -291,6 +292,25 @@ pub(crate) fn prepare_host() {
 /// Host pipelines made, and created from their blobs, since the start.
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
+/// Pipelines created with their blob slowly enough to have been compiled
+/// again ([`STALE`]), whose entry was replaced by the blob they now give.
+pub(crate) static REFRESHED: AtomicU64 = AtomicU64::new(0);
+
+/// A creation with a blob that takes longer than this was not served by the
+/// blob's `VkPipelineCache` data: on the RTX 5090 such a hit takes under
+/// 1 ms (1,505 of 1,505 compute pipelines of a run), a hit in the driver's
+/// own disk cache 10-100 ms, a compile 0.1-20 s. The data had been written
+/// in a process that gave static samplers other places (`super::pins`), or
+/// by another driver; the driver's disk cache is no help past its file's
+/// 4 GiB (its index holds 32-bit offsets: from there it appends compiled
+/// code to the file and indexes none of it, so every later run compiles
+/// again). The pipeline's cache now holds what was compiled, so its blob is
+/// written over the old one and the next run is served by it.
+///
+/// 150 ms, above a disk-cache hit under the warm's 30 parallel creations (a
+/// warm boot at 20 ms rewrote 1,104 entries the driver had served from disk,
+/// each rewrite growing its blob), below any real compile.
+const STALE: Duration = Duration::from_millis(150);
 
 /// The pipeline creations running now: thread, what (load, make), the
 /// pipeline, and since when (`crate::host::now_us`).
@@ -409,11 +429,112 @@ pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, 
     (made, passed)
 }
 
+/// How [`pipeline`]'s last creation on a thread went ([`last`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    /// Nothing created on this thread yet (or it failed).
+    #[default]
+    None,
+    /// Created from its blob, which served it.
+    Loaded,
+    /// Created from its blob too slowly to have been served by it
+    /// ([`STALE`]): its entry was written over with the blob it gives now.
+    Rewritten,
+    /// Compiled without a blob (none, a damaged one, or one the host
+    /// refused), its blob then queued for the writer.
+    Compiled,
+}
+
+thread_local! {
+    /// What this thread's last [`pipeline`] call did, and the bytes of the
+    /// blob it was created with or gave ([`last`]).
+    static LAST: std::cell::Cell<(Outcome, u64)> = const { std::cell::Cell::new((Outcome::None, 0)) };
+}
+
+/// What the last [`pipeline`] call on this thread did, and the bytes of its
+/// blob (about what the pipeline holds on the host's side while alive).
+pub(crate) fn last() -> (Outcome, u64) {
+    LAST.get()
+}
+
+/// Forgets this thread's last creation ([`last`]), before one that may not
+/// reach [`pipeline`].
+pub(crate) fn clear_last() {
+    LAST.set((Outcome::None, 0));
+}
+
+/// Entries queued for the writer and not written yet.
+pub(crate) fn queued() -> u64 {
+    COUNTS.queue.load(Relaxed)
+}
+
+/// Waits until the writer's queue is empty, or `limit` has passed; whether
+/// it is empty.
+pub(crate) fn flush(limit: Duration) -> bool {
+    let began = Instant::now();
+    while COUNTS.queue.load(Relaxed) > 0 {
+        if began.elapsed() >= limit {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
 /// Whether [`pipeline`] passed over the creation it was last asked for on
 /// this thread ([`unless_on_disk`]): not a failure, and not to be tried
 /// another way.
 pub(crate) fn passed_over() -> bool {
     WARMING.get().1
+}
+
+/// If this thread is warming a non-compute pipeline (`unless_on_disk`) and its
+/// blob is already on disk or queued for the writer, marks it passed over,
+/// increments [`PASSED_OVER`], and returns `true`.
+///
+/// Lets [`super::host::HostPipeline::new`] bail out before calling
+/// `ID3D12Device::CreateRootSignature` and building D3D12 PSO descriptors.
+pub(crate) fn skip_if_on_disk(name: &str) -> bool {
+    skip_if_on_disk_in(store(), name)
+}
+
+fn skip_if_on_disk_in(store: Option<&Store>, name: &str) -> bool {
+    if naming_noted(name) {
+        return true;
+    }
+    if WARMING.get().0 && store.is_some_and(|store| store.on_disk(name)) {
+        WARMING.set((true, true));
+        PASSED_OVER.fetch_add(1, Relaxed);
+        return true;
+    }
+    false
+}
+
+thread_local! {
+    /// The names [`naming`] collects on this thread, while it runs.
+    static NAMES: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The blob names `make` reaches on this thread (`HostPipeline::new`
+/// computes a pipeline's names and stops there: nothing is created, read
+/// or written), for `larp precompile --prune`.
+pub(crate) fn naming<T>(make: impl FnOnce() -> T) -> (T, Vec<String>) {
+    NAMES.with_borrow_mut(|n| *n = Some(Vec::new()));
+    let made = make();
+    let names = NAMES.with_borrow_mut(Option::take).unwrap_or_default();
+    (made, names)
+}
+
+/// Inside [`naming`]: notes `name` and returns `true` (the creation then
+/// stops). Outside it, `false`.
+pub(crate) fn naming_noted(name: &str) -> bool {
+    NAMES.with_borrow_mut(|n| n.as_mut().map(|n| n.push(name.to_owned())).is_some())
+}
+
+/// The folder this host's entries are in (`blobs-<vkd3d host>` under
+/// Wine), if blobs are kept on disk.
+pub(crate) fn entries_dir() -> Option<&'static Path> {
+    store()?.entries.as_deref()
 }
 
 /// What [`read`] found for a pipeline.
@@ -546,11 +667,10 @@ fn pipeline_in<T>(
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
-    if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
-        WARMING.set((true, true));
-        PASSED_OVER.fetch_add(1, Relaxed);
+    if kind != "compute" && skip_if_on_disk_in(store, name) {
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
+    LAST.set((Outcome::None, 0));
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
     let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
@@ -562,7 +682,17 @@ fn pipeline_in<T>(
             };
             match made {
                 Ok(pso) => {
-                    COUNTS.with_blob[kind].add(created.elapsed());
+                    let took = created.elapsed();
+                    COUNTS.with_blob[kind].add(took);
+                    LAST.set((Outcome::Loaded, blob.len() as u64));
+                    if took >= STALE
+                        && let Some(store) = store
+                        && let Some(fresh) = host_blob(&pso, cached_blob)
+                    {
+                        REFRESHED.fetch_add(1, Relaxed);
+                        LAST.set((Outcome::Rewritten, fresh.len() as u64));
+                        keep(store, name, fresh, true);
+                    }
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
@@ -616,24 +746,35 @@ fn pipeline_in<T>(
             began.elapsed().as_secs_f64() * 1e3
         )
     });
+    LAST.set((Outcome::Compiled, 0));
     let Some(store) = store else { return Ok(pso) };
+    if let Some(blob) = host_blob(&pso, cached_blob) {
+        LAST.set((Outcome::Compiled, blob.len() as u64));
+        keep(store, name, blob, replace);
+    }
+    Ok(pso)
+}
+
+/// The host's blob of `pso` by `cached_blob`, counted; `None` (counted) if it gives none.
+fn host_blob<T>(pso: &T, cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>) -> Option<Arc<[u8]>> {
     let asked = Instant::now();
     let getting = larp_tracy::zone!("pipeline blob: get from the host");
-    let blob = cached_blob(&pso);
+    let blob = cached_blob(pso);
     drop(getting);
     COUNTS.get_blob.add(asked.elapsed());
     match blob {
-        Ok(blob) if !blob.is_empty() => keep(store, name, blob, replace),
+        Ok(blob) if !blob.is_empty() => Some(blob),
         Ok(_) => {
             COUNTS.blob_failed.fetch_add(1, Relaxed);
+            None
         }
         Err(e) => {
             if COUNTS.blob_failed.fetch_add(1, Relaxed) == 0 {
                 tracing::warn!(error = %e, "pipeline blobs: the host gave none for a pipeline, it is compiled again by the next run");
             }
+            None
         }
     }
-    Ok(pso)
 }
 
 fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
@@ -732,7 +873,7 @@ fn send(job: Job) -> bool {
 fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
     let _zone = larp_tracy::zone!("pipeline blob: write");
     let path = path_of(dir, name);
-    if !replace && path.is_file() {
+    if !replace && std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64) {
         return;
     }
     let began = Instant::now();

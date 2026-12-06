@@ -61,6 +61,15 @@ struct Opt {
 impl Opt {
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
+        // A wide output (`LARP_DISPLAY_WIDE`) is the patched SDR mode's: the
+        // title's output setting is held at the stock Series X size, which
+        // the patch replaces, whatever the file, the environment or the
+        // title's saved settings ask (`put` also clears the legacy UI flag).
+        if matches!(self.def.target, Target::OutputSize { .. })
+            && let Some((w, h)) = larp_core::display::wide()
+        {
+            return Some(size(w, h));
+        }
         self.env
             .as_ref()
             .map(|e| e.1)
@@ -144,6 +153,7 @@ impl Opt {
         t.trim_end_matches('0').trim_end_matches('.').to_owned()
     }
 }
+
 
 struct State {
     path: PathBuf,
@@ -260,11 +270,14 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         std::env::var(var).ok()?
     };
     let value = match s.target {
-        Target::UpscalerScale => text
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|v| (0.33..=1.0).contains(v)),
+        Target::UpscalerScale => {
+            let trimmed = text.trim();
+            s.choices
+                .iter()
+                .find(|c| c.text.eq_ignore_ascii_case(trimmed))
+                .map(|c| c.value)
+                .or_else(|| trimmed.parse::<f64>().ok().filter(|v| (0.33..=1.0).contains(v)))
+        }
         Target::Field { .. } => text
             .trim()
             .parse::<u32>()
@@ -317,6 +330,21 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        // One of the option's own values (`+20%`), a multiplier (`1.2`),
+        // or a percentage (`20%`, `+20%`) over stock.
+        Target::Fov => {
+            let t = text.trim();
+            s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value).or_else(|| {
+                if t.eq_ignore_ascii_case("off") {
+                    return Some(1.0);
+                }
+                match t.strip_suffix('%') {
+                    Some(p) => p.trim_start_matches('+').trim().parse::<f64>().ok().map(|p| 1.0 + p / 100.0),
+                    None => t.parse::<f64>().ok(),
+                }
+                .filter(|v| crate::fov::RANGE.contains(v))
+            })
+        }
         Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
@@ -365,6 +393,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::Fov => crate::fov::set(value),
         Target::Language => {
             const LANG_TAGS: [&str; 9] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR"];
@@ -418,6 +447,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
+        Target::Fov => crate::fov::status(),
         Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
@@ -527,6 +557,10 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
 /// Returns the explicitly requested output resolution `(width, height)` from
 /// `LARP_RESOLUTION` or `settings.ini`, or `None` when left at default.
 pub fn requested_resolution() -> Option<(u32, u32)> {
+    // A wide output sizes the title's display memory itself (`apps/larp` `wide.rs`).
+    if larp_core::display::wide().is_some() {
+        return None;
+    }
     let guard = state();
     let s = guard.as_ref()?;
     for o in &s.opts {
@@ -652,6 +686,18 @@ pub fn load(path: PathBuf) {
         }
     );
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
+        if let Some((w, h)) = larp_core::display::wide() {
+            larp_gpu::set_present_size(w, h);
+            let ignored = if o.env.is_some() || o.running.is_some() {
+                " (LARP_RESOLUTION / LARP_NATIVE_OUTPUT / settings.ini resolution ignored)".to_owned()
+            } else {
+                String::new()
+            };
+            println!(
+                "resolution     LARP_DISPLAY_WIDE={w}x{h}: the title's output setting made {w}x{h}, the patched mode's, legacy UI flag off{ignored}"
+            );
+            continue;
+        }
         if let Some(value) = o.written() {
             let (width, height) = size_of(value);
             larp_gpu::set_present_size(width, height);
@@ -831,6 +877,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::Fov
             | Target::Language => None,
         }
     }
@@ -850,6 +897,13 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                 let (w, h) = size_of(v);
                 write(block, width_at, Kind::U32, f64::from(w));
                 write(block, height_at, Kind::U32, f64::from(h));
+                if larp_core::display::wide().is_some() {
+                    // A wide output: the stock layout, two scanout buffers of
+                    // the patched mode's size and no legacy 4K UI surfaces,
+                    // which the patched pool has no room for.
+                    write(block, 0x638, Kind::Bool, 0.0);
+                    return;
+                }
                 // When rendering below 4K (e.g. 2560x1440 or 1920x1080 on Series X), enable
                 // the title's legacy 4K UI layout flag (+0x638) and size (+0x63C/+0x640) so
                 // HUD/menus scale properly and match the patched UI memory pool (Issues #7, #14).
@@ -877,6 +931,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::Fov
             | Target::Language => {}
         }
     }

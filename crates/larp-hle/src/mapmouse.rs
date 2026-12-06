@@ -130,6 +130,8 @@ static CURSOR_NX: AtomicU32 = AtomicU32::new(0x3f00_0000);
 static CURSOR_NY: AtomicU32 = AtomicU32::new(0x3f00_0000);
 /// The mouse has moved on the open map: the map's cursor follows it.
 static CURSOR_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The last client position a mouse move reported (`u64::MAX`: none yet).
+static LAST_MOVE_AT: AtomicU64 = AtomicU64::new(u64::MAX);
 static WHEEL_DELTA: AtomicI32 = AtomicI32::new(0);
 static DRAG_STEP: Mutex<Option<DragStep>> = Mutex::new(None);
 static UI: Mutex<Ui> = Mutex::new(Ui::new());
@@ -152,29 +154,283 @@ fn ptr_ok(at: u64) -> bool {
     at >= 0x1_0000 && (at >> 47) == 0 && (at & 3) == 0
 }
 
-/// Convert the centered authored stage into the map camera's output pixels.
-fn map_stage_to_output(point: [f32; 2], stage: (u32, u32), output: (u32, u32)) -> [f32; 2] {
-    let (sw, sh) = (stage.0 as f32, stage.1 as f32);
-    let scale = sw.min(sh * 16.0 / 9.0) / 3840.0;
-    let ox = ((sw - sh * 16.0 / 9.0) * 0.5).max(0.0);
-    let oy = ((sh - sw * 9.0 / 16.0) * 0.5).max(0.0);
-    [
-        (point[0] * scale + ox) * output.0 as f32 / sw,
-        (point[1] * scale + oy) * output.1 as f32 / sh,
-    ]
+/// The map camera's screen size (`MapCam::ScreenSize`, which the map's
+/// cursor turns its normalised position into pixels with, and blips' pixels
+/// back): the title answers with its interface size. The map renderer under
+/// the camera (`[MapCam + 0x1c0]`) picks, projects and unprojects in its own
+/// viewport's pixels (`+0x19a44`, two floats). Without the virtual HUD the two
+/// are the same; with it the interface size is the virtual stage (10861x3055
+/// for 5120x1440, screen edges, 50%), so every pick, the waypoint and the
+/// snap to a blip landed at stage pixels in a viewport a fraction that size.
+const MAP_SCREEN_SIZE: usize = 0x022d_a840;
+const MAP_SCREEN_SIZE_PROLOGUE: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x30];
+const MAP_CAM_RENDERER: u64 = 0x1c0;
+const MAP_RENDERER_VIEWPORT: u64 = 0x19a44;
+
+static SCREEN_SIZE_AFTER: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// The getter's return address, output and camera, per thread.
+    static SCREEN_SIZE_CALLS: RefCell<Vec<(u64, u64, u64)>> = const { RefCell::new(Vec::new()) };
 }
 
-unsafe extern "C" fn map_hover_coordinates(regs: *mut Regs) {
-    // The title passes a temporary stack copy in r8, leaving the cursor's
-    // stored coordinates and its drawing unchanged.
-    let at = unsafe { (*regs).r8 };
-    let Some(&output) = larp_core::NATIVE_OUTPUT.get() else { return };
-    let Some(stage) = larp_gpu::hud_layout::active_virtual_size()
-        .or_else(|| crate::modules::d3d12x::selected_virtual_size(output)) else { return };
-    if !ptr_ok(at) { return; }
-    let point = at as *mut f32;
-    let converted = map_stage_to_output(unsafe { [point.read(), point.add(1).read()] }, stage, output);
-    unsafe { point.write(converted[0]); point.add(1).write(converted[1]); }
+/// The size the map's cursor should use: the renderer's viewport when it has
+/// a usable one, else the interface size the title gave.
+fn map_cursor_size(interface: [f32; 2], viewport: [f32; 2]) -> [f32; 2] {
+    let usable = |v: f32| v.is_finite() && (1.0..=16384.0).contains(&v);
+    if usable(viewport[0]) && usable(viewport[1]) { viewport } else { interface }
+}
+
+unsafe extern "C" fn map_screen_size_before(regs: *mut Regs) {
+    // SAFETY: `callhook`'s saved volatile registers and return slot.
+    let regs = unsafe { &mut *regs };
+    let after = SCREEN_SIZE_AFTER.load(Ordering::Relaxed);
+    if after == 0 || !ptr_ok(regs.rdx) {
+        return;
+    }
+    SCREEN_SIZE_CALLS.with(|c| c.borrow_mut().push((regs.ret, regs.rdx, regs.rcx)));
+    regs.ret = after as u64;
+}
+
+unsafe extern "C" fn map_screen_size_returned(_rax: u64, slot: *mut u64) {
+    let Some((ret, out, cam)) = SCREEN_SIZE_CALLS.with(|c| c.borrow_mut().pop()) else {
+        std::process::abort();
+    };
+    // SAFETY: the after stub's return-address slot.
+    unsafe { *slot = ret };
+    if !ptr_ok(cam) || (cam & 0x0f) != 0 {
+        return;
+    }
+    // SAFETY: `out` is the caller's `[f32; 2]` (pointer-checked at entry); the
+    // camera is the title's live `MapCam`, its renderer pointer checked first.
+    unsafe {
+        let renderer = ((cam + MAP_CAM_RENDERER) as *const u64).read_unaligned();
+        if !ptr_ok(renderer) {
+            return;
+        }
+        let at = (renderer + MAP_RENDERER_VIEWPORT) as *const f32;
+        let viewport = [at.read_unaligned(), at.add(1).read_unaligned()];
+        let out = out as *mut [f32; 2];
+        let interface = out.read_unaligned();
+        let size = map_cursor_size(interface, viewport);
+        out.write_unaligned(size);
+        CURSOR_STAGE.store(pack(interface), Ordering::Relaxed);
+        CURSOR_VIEW.store(pack(size), Ordering::Relaxed);
+    }
+}
+
+// The cursor's circle is the interface's: it is drawn where the cursor's
+// stored point (`MapInputHandler + 0x140`, a bound property) lies in the
+// authored 3840x2160 interface, which the title fits whole and centred into
+// its interface size (the virtual stage). On stock the two are the same
+// pixels; with the virtual HUD (5120x1440, edges, 50%: a 10861x3055 stage,
+// the authored frame 1.414x and 2715 in) the centred cursor's 5430x1527 was
+// drawn at 4900x1018 of 5120x1440. So the stored point is kept in authored
+// units (what the circle reads) and turned back into the renderer's pixels
+// at each place the map hands it to its renderer: the hover and select
+// picks, the waypoint's unprojection, the renderer's own cursor, the region
+// test and the zoom pivot's norm.
+
+/// The interface size and the renderer viewport the getter last saw (f32 pairs; 0: none).
+static CURSOR_STAGE: AtomicU64 = AtomicU64::new(0);
+static CURSOR_VIEW: AtomicU64 = AtomicU64::new(0);
+/// Every site below is in: only then is anything converted.
+static CIRCLE_ON: AtomicBool = AtomicBool::new(false);
+
+fn pack(v: [f32; 2]) -> u64 {
+    u64::from(v[0].to_bits()) | u64::from(v[1].to_bits()) << 32
+}
+
+fn unpack(v: u64) -> [f32; 2] {
+    [f32::from_bits(v as u32), f32::from_bits((v >> 32) as u32)]
+}
+
+fn cursor_spaces() -> Option<([f32; 2], [f32; 2])> {
+    if !CIRCLE_ON.load(Ordering::Acquire) {
+        return None;
+    }
+    let (stage, view) = (CURSOR_STAGE.load(Ordering::Relaxed), CURSOR_VIEW.load(Ordering::Relaxed));
+    let (stage, view) = (unpack(stage), unpack(view));
+    let ok = |v: [f32; 2]| v.iter().all(|x| x.is_finite() && *x >= 1.0);
+    (ok(stage) && ok(view)).then_some((stage, view))
+}
+
+/// The authored 3840x2160 frame fitted whole and centred into the stage: its scale and offset.
+fn authored_fit(stage: [f32; 2]) -> (f32, [f32; 2]) {
+    let scale = (stage[0] / 3840.0).min(stage[1] / 2160.0);
+    (scale, [(stage[0] - 3840.0 * scale) * 0.5, (stage[1] - 2160.0 * scale) * 0.5])
+}
+
+/// Renderer pixels to the authored units the cursor's circle is drawn in.
+fn renderer_to_authored(px: [f32; 2], stage: [f32; 2], view: [f32; 2]) -> [f32; 2] {
+    let (scale, offset) = authored_fit(stage);
+    [0, 1].map(|i| (px[i] * stage[i] / view[i] - offset[i]) / scale)
+}
+
+/// The authored units back to renderer pixels.
+fn authored_to_renderer(at: [f32; 2], stage: [f32; 2], view: [f32; 2]) -> [f32; 2] {
+    let (scale, offset) = authored_fit(stage);
+    [0, 1].map(|i| (at[i] * scale + offset[i]) * view[i] / stage[i])
+}
+
+/// # Safety
+/// `at` is null or the title's `[f32; 2]` (a stack copy at every hooked site).
+unsafe fn point_to_renderer(at: u64) {
+    let Some((stage, view)) = cursor_spaces() else { return };
+    if !ptr_ok(at) {
+        return;
+    }
+    let point = at as *mut [f32; 2];
+    // SAFETY: the caller's promise.
+    unsafe { point.write_unaligned(authored_to_renderer(point.read_unaligned(), stage, view)) };
+}
+
+/// A call given the stored point's stack copy in `rdx`.
+unsafe extern "C" fn cursor_point_rdx(regs: *mut Regs) {
+    // SAFETY: `callhook`'s saved registers; each site's rdx is a stack copy.
+    unsafe { point_to_renderer((*regs).rdx) };
+}
+
+/// The hover pick, given its stack copy in `r8`.
+unsafe extern "C" fn cursor_point_r8(regs: *mut Regs) {
+    // SAFETY: as above, r8.
+    unsafe { point_to_renderer((*regs).r8) };
+}
+
+static TO_AUTHORED_AFTER: AtomicUsize = AtomicUsize::new(0);
+static NORM_AFTER: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// Return address and output of the norm-to-pixels call that stores the cursor.
+    static TO_AUTHORED_CALLS: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
+    /// Return address and output of the cursor's norm getter.
+    static NORM_CALLS: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn take_return(stack: &'static std::thread::LocalKey<RefCell<Vec<(u64, u64)>>>, regs: &mut Regs, after: usize) {
+    if after == 0 || !ptr_ok(regs.rdx) {
+        return;
+    }
+    stack.with(|c| c.borrow_mut().push((regs.ret, regs.rdx)));
+    regs.ret = after as u64;
+}
+
+unsafe extern "C" fn to_authored_before(regs: *mut Regs) {
+    // SAFETY: `callhook`'s saved registers.
+    take_return(&TO_AUTHORED_CALLS, unsafe { &mut *regs }, TO_AUTHORED_AFTER.load(Ordering::Relaxed));
+}
+
+unsafe extern "C" fn to_authored_returned(_rax: u64, slot: *mut u64) {
+    let Some((ret, out)) = TO_AUTHORED_CALLS.with(|c| c.borrow_mut().pop()) else {
+        std::process::abort();
+    };
+    // SAFETY: the after stub's slot; `out` the caller's `[f32; 2]`, checked at entry.
+    unsafe {
+        *slot = ret;
+        if let Some((stage, view)) = cursor_spaces() {
+            let out = out as *mut [f32; 2];
+            out.write_unaligned(renderer_to_authored(out.read_unaligned(), stage, view));
+        }
+    }
+}
+
+unsafe extern "C" fn norm_before(regs: *mut Regs) {
+    // SAFETY: `callhook`'s saved registers.
+    take_return(&NORM_CALLS, unsafe { &mut *regs }, NORM_AFTER.load(Ordering::Relaxed));
+}
+
+unsafe extern "C" fn norm_returned(_rax: u64, slot: *mut u64) {
+    let Some((ret, out)) = NORM_CALLS.with(|c| c.borrow_mut().pop()) else {
+        std::process::abort();
+    };
+    // SAFETY: as above. The getter gave the stored point over the renderer size.
+    unsafe {
+        *slot = ret;
+        if let Some((stage, view)) = cursor_spaces() {
+            let out = out as *mut [f32; 2];
+            let norm = out.read_unaligned();
+            let px = authored_to_renderer([norm[0] * view[0], norm[1] * view[1]], stage, view);
+            out.write_unaligned([px[0] / view[0], px[1] / view[1]]);
+        }
+    }
+}
+
+/// Call sites (rva, its target) handed the stored point's stack copy in rdx.
+const CURSOR_POINT_RDX_SITES: [(usize, usize); 4] = [
+    (0x0232_4757, 0x02a7_ebe0), // set cursor: the renderer's cursor
+    (0x0232_3a05, 0x0232_41d0), // A: the blip under the cursor
+    (0x0232_4198, 0x022d_a890), // the region under the cursor
+    (0x0232_4f38, 0x02a7_eb60), // the cursor's world point (waypoint)
+];
+const CURSOR_HOVER_SITE: (usize, usize) = (0x0232_3009, 0x0232_4d50);
+const CURSOR_STORE_SITE: (usize, usize) = (0x0232_46fc, 0x0232_4770);
+const CURSOR_NORM_SITE: (usize, usize) = (0x0232_3bc6, 0x0232_4330);
+
+/// # Safety
+/// As `install`.
+unsafe fn install_cursor_circle(base: usize) -> Result<(), String> {
+    let to_authored = callhook::after_stub(to_authored_returned).map_err(|e| e.to_string())?;
+    let norm = callhook::after_stub(norm_returned).map_err(|e| e.to_string())?;
+    TO_AUTHORED_AFTER.store(to_authored, Ordering::Relaxed);
+    NORM_AFTER.store(norm, Ordering::Relaxed);
+    let sites: Vec<(usize, usize, callhook::Before)> = CURSOR_POINT_RDX_SITES
+        .iter()
+        .map(|&(s, t)| (s, t, cursor_point_rdx as callhook::Before))
+        .chain([
+            (CURSOR_HOVER_SITE.0, CURSOR_HOVER_SITE.1, cursor_point_r8 as callhook::Before),
+            (CURSOR_NORM_SITE.0, CURSOR_NORM_SITE.1, norm_before as callhook::Before),
+            // Last: the point is stored in authored units only once every reader converts.
+            (CURSOR_STORE_SITE.0, CURSOR_STORE_SITE.1, to_authored_before as callhook::Before),
+        ])
+        .collect();
+    // Every site is checked first, so a differing build gets none of them.
+    for &(site, target, _) in &sites {
+        // SAFETY: inside the mapped image.
+        let code = unsafe { std::slice::from_raw_parts((base + site) as *const u8, 5) };
+        if !callhook::is_call_to(code, base + site, base + target) {
+            return Err(format!("{:#x} is not the expected call", PREFERRED + site));
+        }
+    }
+    for (site, target, before) in sites {
+        // SAFETY: the caller's promise; checked above and again by `redirect_call`.
+        unsafe { callhook::redirect_call(base + site, base + target, before) }.map_err(|e| e.to_string())?;
+    }
+    CIRCLE_ON.store(true, Ordering::Release);
+    Ok(())
+}
+
+/// With the virtual HUD: the map's cursor in the renderer's pixels, for the
+/// pad and the mouse alike (not tied to the mouse being on).
+unsafe fn install_virtual_hud(base: usize) {
+    if std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").as_deref() != Ok("1")
+        || larp_core::NATIVE_OUTPUT.get().is_none()
+        || !bytes_match(base, MAP_UPDATE_ENTRY, &MAP_UPDATE_PROLOGUE)
+        || !bytes_match(base, MAP_SCREEN_SIZE, &MAP_SCREEN_SIZE_PROLOGUE)
+    {
+        return;
+    }
+    let stub = match callhook::after_stub(map_screen_size_returned) {
+        Ok(stub) => stub,
+        Err(e) => {
+            tracing::warn!(error = %e, "virtual HUD: map cursor size hook not placed");
+            return;
+        }
+    };
+    SCREEN_SIZE_AFTER.store(stub, Ordering::Relaxed);
+    // SAFETY: the caller's promise; `hook_entry` checks the prologue.
+    match unsafe { callhook::hook_entry(base + MAP_SCREEN_SIZE, &MAP_SCREEN_SIZE_PROLOGUE, map_screen_size_before) } {
+        Ok(()) => tracing::info!("virtual HUD: map cursor in the map renderer's pixels (cursor size hook installed)"),
+        Err(e) => {
+            SCREEN_SIZE_AFTER.store(0, Ordering::Relaxed);
+            tracing::warn!(error = %e, "virtual HUD: map cursor size hook not placed");
+            return;
+        }
+    }
+    // SAFETY: the caller's promise.
+    match unsafe { install_cursor_circle(base) } {
+        Ok(()) => tracing::info!("virtual HUD: map cursor circle in authored units (7 call sites)"),
+        Err(e) => tracing::warn!(error = %e, "virtual HUD: map cursor circle hooks not placed (circle off its pick)"),
+    }
 }
 
 fn image_size(base: usize) -> usize {
@@ -203,6 +459,25 @@ struct DragStep {
     cur_norm: [f32; 2],
     dx_px: i32,
     dy_px: i32,
+}
+
+/// Whether the map's cursor is the mouse's this frame. A pad in use (anything
+/// pressed in the last 300 ms, `gameinput::pad_active`) takes it back, until
+/// the mouse really moves again: else the mouse's last place was written over
+/// the pad's cursor every frame and the selector stayed where the mouse sat.
+fn mouse_owns_cursor() -> bool {
+    if crate::modules::gameinput::pad_active() {
+        CURSOR_ACTIVE.store(false, Ordering::Relaxed);
+        return false;
+    }
+    CURSOR_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// A mouse-move message that moved the mouse (Wine also sends them when the
+/// cursor is shown, clipped or warped, without the hand moving it).
+fn really_moved(x: i32, y: i32) -> bool {
+    let at = (u64::from(x as u32) << 32) | u64::from(y as u32);
+    LAST_MOVE_AT.swap(at, Ordering::Relaxed) != at
 }
 
 fn cursor_norm() -> [f32; 2] {
@@ -356,7 +631,7 @@ unsafe extern "C" fn map_unbind_or_dtor_entered(regs: *mut Regs) {
 
 /// Before the title centres the map's cursor: put it where the mouse is.
 unsafe extern "C" fn map_center_cursor_before(regs: *mut Regs) {
-    if crate::settings::is_open() || !CURSOR_ACTIVE.load(Ordering::Relaxed) {
+    if crate::settings::is_open() || !mouse_owns_cursor() {
         return;
     }
     // SAFETY: `callhook`'s saved volatile registers at `call MAP_SET_CURSOR_NORM`.
@@ -558,7 +833,7 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
         return;
     }
     let (drag_step, wheel_delta) = take_map_inputs();
-    let mouse_cursor = CURSOR_ACTIVE.load(Ordering::Relaxed);
+    let mouse_cursor = mouse_owns_cursor();
     if !mouse_cursor && drag_step.is_none() && wheel_delta == 0 {
         return;
     }
@@ -799,6 +1074,9 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
     let now = now_us();
     match message {
         wm::WM_MOUSEMOVE => {
+            if !really_moved(x, y) {
+                return;
+            }
             let Some(norm) = client_norm(hwnd, x, y) else {
                 return;
             };
@@ -919,6 +1197,8 @@ pub(crate) fn pad() -> MapPad {
 /// hook's prologue is checked inside the image first, so another build
 /// gets no hook.
 pub unsafe fn install(base: usize) {
+    // SAFETY: the caller's promise.
+    unsafe { install_virtual_hud(base) };
     if !*ON {
         return;
     }
@@ -928,16 +1208,6 @@ pub unsafe fn install(base: usize) {
     {
         tracing::info!("mouse and keyboard: not build 1.0.2.1's map: no mouse on the map");
         return;
-    }
-    if std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").as_deref() == Ok("1")
-        && larp_core::NATIVE_OUTPUT.get().is_some()
-    {
-        // SAFETY: this is a checked call site in the mapped image, before title threads start.
-        if let Err(e) = unsafe { callhook::redirect_call(base + 0x0232_3009, base + 0x0232_4d50, map_hover_coordinates) } {
-            tracing::warn!(error = %e, "virtual HUD: map hover coordinate hook not placed");
-        } else {
-            tracing::info!("virtual HUD: map hover coordinate hook installed");
-        }
     }
     BASE.store(base, Ordering::Release);
     // SAFETY: the caller's promise; `hook_entry` checks the prologue.
@@ -1015,14 +1285,86 @@ pub unsafe fn install(base: usize) {
 mod tests {
     use super::*;
 
+    /// The map's own norm <-> pixel steps (`0x1423246d0` / `0x142325cf0`)
+    /// with the size the hook hands them.
+    fn pick_point(norm: [f32; 2], size: [f32; 2]) -> [f32; 2] {
+        [norm[0] * size[0], norm[1] * size[1]]
+    }
+
     #[test]
-    fn virtual_hud_map_hover_uses_output_coordinates() {
-        assert_eq!(map_stage_to_output([1920.0, 1080.0], (5160, 2160), (3440, 1440)), [1720.0, 720.0]);
-        assert_eq!(map_stage_to_output([0.0, 0.0], (5160, 2160), (3440, 1440)), [440.0, 0.0]);
-        assert_eq!(map_stage_to_output([3840.0, 2160.0], (5160, 2160), (3440, 1440)), [3000.0, 1440.0]);
-        assert_eq!(map_stage_to_output([1920.0, 1080.0], (7680, 2160), (5120, 1440)), [2560.0, 720.0]);
-        assert_eq!(map_stage_to_output([0.0, 0.0], (7680, 2160), (5120, 1440)), [1280.0, 0.0]);
-        assert_eq!(map_stage_to_output([3840.0, 2160.0], (7680, 2160), (5120, 1440)), [3840.0, 1440.0]);
+    fn virtual_hud_map_cursor_uses_the_renderer_viewport() {
+        // 5120x1440, screen edges, 50%: the stage is held to 7680x4320 pixels.
+        larp_gpu::hud_layout::ask_placement(1.0);
+        larp_gpu::hud_layout::ask_scale(0.5);
+        let stage = crate::modules::d3d12x::selected_virtual_size((5120, 1440)).unwrap();
+        assert_eq!(stage, (10861, 3055));
+        let interface = [stage.0 as f32, stage.1 as f32];
+        let viewport = [5120.0, 1440.0];
+        let size = map_cursor_size(interface, viewport);
+        assert_eq!(size, viewport);
+        // The centred cursor picks the middle of the map, a corner its corner.
+        assert_eq!(pick_point([0.5, 0.5], size), [2560.0, 720.0]);
+        assert_eq!(pick_point([1.0, 1.0], size), [5120.0, 1440.0]);
+        // A blip projected at (3840, 360) snaps the cursor there, not to 0.35 x 0.12.
+        assert_eq!([3840.0 / size[0], 360.0 / size[1]], [0.75, 0.25]);
+        // Without the fix the centred cursor picked (5430, 1528) in a 5120x1440 viewport.
+        assert!(pick_point([0.5, 0.5], interface)[0] > 5120.0);
+        // 3440x1440 edges 100% (upstream's case): the stage 5160x2160, the same mapping.
+        assert_eq!(pick_point([0.5, 0.5], map_cursor_size([5160.0, 2160.0], [3440.0, 1440.0])), [1720.0, 720.0]);
+    }
+
+    fn close(a: [f32; 2], b: [f32; 2]) -> bool {
+        (a[0] - b[0]).abs() < 0.5 && (a[1] - b[1]).abs() < 0.5
+    }
+
+    /// Where the title draws the circle on a 5120x1440 output: the stored
+    /// point in the authored frame, fitted into the stage, the stage over the output.
+    fn circle_on_output(at: [f32; 2], stage: [f32; 2]) -> [f32; 2] {
+        let (scale, offset) = authored_fit(stage);
+        [0, 1].map(|i| (at[i] * scale + offset[i]) * [5120.0, 1440.0][i] / stage[i])
+    }
+
+    #[test]
+    fn the_cursor_circle_sits_on_its_pick() {
+        // The user's case: 5120x1440, screen edges, 50%; the renderer at the stage size.
+        let stage = [10861.0, 3055.0];
+        for view in [stage, [5120.0, 1440.0]] {
+            for norm in [[0.5, 0.5], [0.0, 0.0], [1.0, 1.0], [0.25, 0.8]] {
+                let px = [norm[0] * view[0], norm[1] * view[1]];
+                let at = renderer_to_authored(px, stage, view);
+                assert!(close(authored_to_renderer(at, stage, view), px), "{view:?} {norm:?}");
+                let want = [norm[0] * 5120.0, norm[1] * 1440.0];
+                assert!(close(circle_on_output(at, stage), want), "{view:?} {norm:?}: {:?}", circle_on_output(at, stage));
+            }
+        }
+        // The centred cursor is the authored frame's middle.
+        assert!(close(renderer_to_authored([5430.5, 1527.5], stage, stage), [1920.0, 1080.0]));
+        // Before: the stored 5430x1527 was drawn at 4900x1018 (the user's screenshot).
+        let before = circle_on_output([5430.5, 1527.5], stage);
+        assert!((before[0] - 4900.0).abs() < 2.0 && (before[1] - 1018.0).abs() < 2.0, "{before:?}");
+        // Stock (3840x2160 everywhere): nothing changes.
+        let stock = [3840.0, 2160.0];
+        assert_eq!(renderer_to_authored([1000.0, 700.0], stock, stock), [1000.0, 700.0]);
+        assert_eq!(authored_to_renderer([1000.0, 700.0], stock, stock), [1000.0, 700.0]);
+        // Centred placement at 50%: a 16:9 stage, only a scale.
+        assert!(close(renderer_to_authored([3840.0, 2160.0], [7680.0, 4320.0], [7680.0, 4320.0]), [1920.0, 1080.0]));
+    }
+
+    #[test]
+    fn no_renderer_viewport_keeps_the_interface_size() {
+        let interface = [10861.0, 3055.0];
+        assert_eq!(map_cursor_size(interface, [0.0, 0.0]), interface);
+        assert_eq!(map_cursor_size(interface, [f32::NAN, 1440.0]), interface);
+        assert_eq!(map_cursor_size(interface, [5120.0, 1e9]), interface);
+    }
+
+    #[test]
+    fn a_mouse_message_without_movement_takes_no_cursor() {
+        assert!(really_moved(100, 200));
+        assert!(!really_moved(100, 200));
+        assert!(really_moved(101, 200));
+        assert!(really_moved(-5, 7));
+        assert!(!really_moved(-5, 7));
     }
 
     #[test]

@@ -4,12 +4,15 @@
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
+//! * [`display`]: a display wider than 16:9 (`LARP_DISPLAY_WIDE`).
 
 pub mod config;
+pub mod display;
 pub mod i18n;
 pub mod logging;
 pub mod pad;
 pub mod policy;
+pub mod switch;
 
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};

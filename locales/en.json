@@ -220,6 +220,8 @@
         "setting.exposure.label": "Exposure (EV)",
         "setting.first_person.about": "The view from the character's eyes, on foot and driving (the title has it, no control of its reaches it). F7 switches it too. Game build 1.0.2.1 only.",
         "setting.first_person.label": "First-person view",
+        "setting.fov.about": "Widens the cameras' vertical field of view by this much over the title's (the camera feels farther from the character); culling, streaming, rays and frame generation follow. Cutscenes and aiming widen too; the first-person view keeps its own. Takes effect at once. Game build 1.0.2.1 only.",
+        "setting.fov.label": "Field of view",
         "setting.frame_generation.about": "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR and DittoSR make one). Needs DLSS, FSR or DittoSR upscaling.",
         "setting.frame_generation.label": "Frame generation",
         "setting.frame_generator.about": "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 6x), or DittoSR's (its ini's frame_gen=1). Each works with each upscaler.",

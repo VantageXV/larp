@@ -69,7 +69,8 @@ static const uint BUDGET = 1u << 27;
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
-static const uint SPLIT = 2;
+// As `SPLIT` in `indirect.rs` (a test keeps the two the same).
+static const uint SPLIT = 6;
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
 // order, and every thread then reads whether its own record fitted. A
@@ -401,8 +402,20 @@ fn validate_layout(
 }
 
 /// The parts [`bound_split`] makes of a dispatch, the most groups of each,
-/// and the bytes between them.
-pub(crate) const SPLIT: u32 = 2;
+/// and the bytes between them. Six parts (393,210 groups) hold the final
+/// gather's 8 groups for each 16x16 tile of the widest output
+/// (`LARP_DISPLAY_WIDE=7680x1440`: 345,600; 5120x1440: 230,400), whose
+/// scene is the output's size: with two, a record past 131,070 groups was
+/// clamped to 65,535 (the clamp's `given.x <= SPLIT * 65535` fails), and
+/// the tiles past them kept the light of frames before (another scene's,
+/// over most of a 32:9 picture). Only [`parts`] of them are executed.
+pub(crate) const SPLIT: u32 = 6;
+/// The parts executed of [`SPLIT`]: all of them, whatever the output.
+pub(crate) fn parts() -> u32 {
+    // Every part always: an empty one costs next to nothing, and a 16:9 run at a
+    // native 3840x2160 scene (scaling_mode 1/1) needs more than two too.
+    SPLIT
+}
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
 
@@ -435,7 +448,8 @@ const CHECK: u32 = 8;
 /// Why an indirect dispatch of a program with a group base is executed as
 /// the title made it, not in parts ([`bounded`]): what keeps its record at
 /// or below [`PART`] groups in x at every render size the layer gives (at
-/// most 3840x2160: 240 x 136 tiles of 16 pixels), or that nothing read
+/// most 3840x2160: 240 x 136 tiles of 16 pixels; a wide output, 7680x1440
+/// at most, has fewer pixels and tiles), or that nothing read
 /// says it can pass them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Bound {
@@ -738,5 +752,21 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The clamp's source splits into as many parts as the host executes
+    /// at most, and they hold the final gather of the widest output.
+    #[test]
+    fn split_holds_the_widest_final_gather() {
+        assert!(SOURCE.contains(&format!("static const uint SPLIT = {SPLIT};")));
+        let final_gather = |w: u32, h: u32| 8 * w.div_ceil(16) * h.div_ceil(16);
+        assert!(final_gather(7680, 1440) <= SPLIT * PART);
+        // A 16:9 run: the scene is at most 2560x1440 (2/3 of a 4K output).
+        assert!(final_gather(2560, 1440) <= 2 * PART);
     }
 }

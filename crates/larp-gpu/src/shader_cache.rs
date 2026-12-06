@@ -72,8 +72,15 @@ fn build() -> &'static [u8; 32] {
         hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
         hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
         // And whether the host runs waves of 32 (wave64 programs are made
-        // for them then): known once the host is made, as it is now.
-        hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+        // for them then), whether Wave32 barrier optimization is active,
+        // and the mesh LocalSize=32 folding mode.
+        hash.update(&[
+            u8::from(larp_shader::emit::host_uses_wave32()),
+            u8::from(larp_shader::emit::w32_barrier_opt()),
+            larp_shader::emit::mesh_ls32() as u8,
+        ]);
+        // And whether the host supports SM 6.2 native 16-bit shader ops.
+        hash.update(&[u8::from(larp_shader::emit::host_native16())]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
@@ -98,6 +105,45 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     translation(container, "shader.dxil", translate)
 }
 
+/// Translates every container the recorded list names through
+/// [`host_shader`], so that when the list is queued each pipeline's creation
+/// finds its translation in the cache instead of translating it there. The
+/// pipeline work and the shader work are then two stages at the hold rather
+/// than one interleaved one: at a start whose pipeline blobs are gone, the
+/// menu's compile is the pipeline creations alone.
+///
+/// A container the translator cannot handle is counted and left to its
+/// pipeline as before. Returns (containers, translated, failed).
+///
+/// `LARP_SHADER_PRELOAD=0` keeps the older order, where each pipeline
+/// translates its shaders as the list queues it.
+pub(crate) fn preload_containers<'a>(containers: impl Iterator<Item = &'a [u8]>) -> (u64, u64, u64) {
+    if std::env::var_os("LARP_SHADER_PRELOAD").is_some_and(|v| v == "0") {
+        return (0, 0, 0);
+    }
+    let began = std::time::Instant::now();
+    let (mut seen, mut translated, mut failed) = (0u64, 0u64, 0u64);
+    for container in containers {
+        seen += 1;
+        match host_shader(container) {
+            Ok(_) => translated += 1,
+            Err(e) => {
+                failed += 1;
+                if failed <= 5 {
+                    tracing::warn!(error = %e, "shader preload: a container did not translate");
+                }
+            }
+        }
+    }
+    tracing::info!(
+        containers = seen,
+        translated,
+        failed,
+        ms = began.elapsed().as_millis() as u64,
+        "shaders: every container the list names, translated before any pipeline is queued"
+    );
+    (seen, translated, failed)
+}
 /// The quad mask variant of a pixel program's translation
 /// (`larp_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
@@ -315,6 +361,11 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    word(&mut out, s.table_cbvs.len() as u32);
+    for &(slot, dword) in &s.table_cbvs {
+        word(&mut out, u32::from(slot));
+        word(&mut out, dword);
+    }
     out
 }
 
@@ -400,6 +451,14 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let n = r.word()? as usize;
+    if n > larp_shader::emit::TABLE_CBVS_MOST {
+        return None;
+    }
+    let mut table_cbvs = Vec::with_capacity(n);
+    for _ in 0..n {
+        table_cbvs.push((u8::try_from(r.word()?).ok()?, r.word()?));
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -414,6 +473,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         half_accesses,
         lds_meetings,
         constant_reads,
+        table_cbvs,
         slot_views,
     })
 }

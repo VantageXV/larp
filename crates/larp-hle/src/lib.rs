@@ -28,7 +28,9 @@ macro_rules! assert_layout {
     }};
 }
 
+pub mod display;
 pub mod firstperson;
+pub mod fov;
 mod host;
 pub mod mousehook;
 pub mod modules;
@@ -38,6 +40,7 @@ pub mod runtime;
 pub mod mapmouse;
 pub mod settings;
 pub mod vehicle;
+pub mod workers;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
@@ -54,6 +57,7 @@ pub use larp_gpu::slfg;
 pub use larp_gpu::console;
 pub use larp_gpu::copyback;
 pub use larp_gpu::descriptor::translate_as_host;
+pub use larp_gpu::on_wine;
 pub use larp_gpu::reflex;
 pub use modules::xmem::alias_pool_pages;
 pub use larp_gpu::title_wc_heap;

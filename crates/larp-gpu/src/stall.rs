@@ -280,6 +280,52 @@ pub(crate) fn start() {
     });
 }
 
+/// Hitches: `LARP_HITCH_STACKS_MS=<ms>` (0 or unset: off) prints every
+/// thread's stack when no frame has begun for that long, once per hitch,
+/// at most `LARP_HITCH_STACKS_MAX` times a run (6 by default), and only
+/// after `LARP_HITCH_STACKS_AFTER` frames (1000 by default: past the menu's
+/// loads). What a title thread does in a one-off frame of hundreds of ms
+/// the card was idle for: the stacks say where the threads were.
+pub(crate) fn hitch_stacks_start() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if ONCE.is_completed() {
+        return;
+    }
+    ONCE.call_once(|| {
+        let env = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(d);
+        let ms = env("LARP_HITCH_STACKS_MS", 0);
+        if ms == 0 {
+            return;
+        }
+        let most = env("LARP_HITCH_STACKS_MAX", 6);
+        let after = env("LARP_HITCH_STACKS_AFTER", 1000);
+        let _ = std::thread::Builder::new().name("larp-hitch".into()).spawn(move || {
+            let mut frame = crate::frame::current();
+            let mut since = std::time::Instant::now();
+            let mut said_this = false;
+            let mut said = 0;
+            while said < most {
+                // (A watcher's own period, not a wait for a result.)
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                let now = crate::frame::current();
+                if now != frame {
+                    (frame, since, said_this) = (now, std::time::Instant::now(), false);
+                    continue;
+                }
+                let held = since.elapsed().as_millis() as u64;
+                if !said_this && held >= ms && frame >= after {
+                    said_this = true;
+                    said += 1;
+                    let Some(dump) = STACKS.get() else { return };
+                    tracing::warn!("hitch: no frame begun for {held} ms (frame {frame}); every thread's stack follows");
+                    dump();
+                    tracing::warn!("hitch: stacks done after {} ms without a frame", since.elapsed().as_millis());
+                }
+            }
+        });
+    });
+}
+
 /// What prints every thread's stack (`larp_loader::dump_stacks`,
 /// [`stacks_with`]).
 static STACKS: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();

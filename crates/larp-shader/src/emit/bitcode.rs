@@ -7,7 +7,9 @@
 
 use std::collections::HashMap;
 
+mod facts;
 pub mod opt;
+pub(crate) use facts::{Facts, LegacyForm};
 mod pairs;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -17,6 +19,7 @@ pub(crate) struct Ty(u32);
 enum TypeDef {
     Void,
     Int(u32),
+    Half,
     Float,
     Double,
     /// Pointee and address space.
@@ -50,6 +53,7 @@ struct Global {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Const {
     Int(i64),
+    Half(u16),
     Float(u32),
     Undef,
     Aggregate(Vec<u32>),
@@ -96,6 +100,8 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    FpTrunc = 7,
+    FpExt = 8,
     Bitcast = 11,
 }
 
@@ -216,6 +222,8 @@ pub(crate) struct Module {
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
+    /// Facts of f32 instruction results the lowering knows ([`Module::assume`]).
+    assumed: HashMap<u32, facts::Facts>,
 }
 
 impl Module {
@@ -234,6 +242,9 @@ impl Module {
     }
     pub fn int(&mut self, bits: u32) -> Ty {
         self.ty(TypeDef::Int(bits))
+    }
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
     }
     pub fn float(&mut self) -> Ty {
         self.ty(TypeDef::Float)
@@ -278,6 +289,10 @@ impl Module {
         let t = self.int(32);
         self.int_const(t, i64::from(v as i32))
     }
+    pub fn i16(&mut self, v: u16) -> V {
+        let t = self.int(16);
+        self.int_const(t, i64::from(v as i16))
+    }
     pub fn i8(&mut self, v: u8) -> V {
         let t = self.int(8);
         self.int_const(t, i64::from(v as i8))
@@ -285,6 +300,10 @@ impl Module {
     pub fn bool(&mut self, v: bool) -> V {
         let t = self.int(1);
         self.int_const(t, -i64::from(v))
+    }
+    pub fn f16(&mut self, bits: u16) -> V {
+        let t = self.half();
+        self.constant(t, Const::Half(bits))
     }
     pub fn f32(&mut self, bits: u32) -> V {
         let t = self.float();
@@ -313,6 +332,37 @@ impl Module {
                 _ => None,
             },
             _ => None,
+        }
+    }
+
+    /// The value of an f32 constant, or of a bitcast of an i32 constant; `None` for
+    /// anything else.
+    pub fn float_value(&self, v: V) -> Option<f32> {
+        let bits = match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(x) => x,
+                _ => return None,
+            },
+            V::Inst(i) => match self.insts[i as usize].op {
+                Op::Cast(Cast::Bitcast, x) => match self.int_value(x) {
+                    Some(n) if self.types[self.type_of(v).0 as usize] == TypeDef::Float => n as u32,
+                    _ => return None,
+                },
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some(f32::from_bits(bits))
+    }
+
+    /// True if `v` is a constant `half` other than `+0.0` or `-0.0`.
+    pub fn half_nonzero_k(&self, v: V) -> bool {
+        match v {
+            V::Const(idx) => matches!(
+                self.consts.get(idx as usize),
+                Some((_, Const::Half(bits))) if bits & 0x7FFF != 0
+            ),
+            _ => false,
         }
     }
 
@@ -711,6 +761,289 @@ impl Module {
         (rpo, preds, idom)
     }
 
+    /// `LARP_MESH_LS32`: folds a formally-proven-safe `32 * passes`-thread mesh shader
+    /// (`passes in 2..=4`) into a single 32-lane warp (`[32, 1, 1]`) executing `passes`
+    /// iterations (`flat = lane + iter * 32`), hoisting `setMeshOutputCounts`, `lane`, and
+    /// loop-invariant pure setup/handles out of the loop into block `0`.
+    ///
+    /// Safety preconditions verified strictly before mutating anything:
+    /// - Zero uninitialized globals (no LDS / TGSM).
+    /// - Entry block `0` has no phis and no predecessors.
+    /// - Reachable blocks contain zero `Store` / `AtomicRmw` / `CmpXchg`, zero `dx.op.barrier`,
+    ///   zero UAV stores or atomics, zero non-mesh-output `Effect::Writes` intrinsics
+    ///   (strict whitelist: `setMeshOutputCounts`, `emitIndices`, `storeVertexOutput*`,
+    ///   `storePrimitiveOutput*`), zero `quad*` ops, zero cross-lane `wave*` ops other than
+    ///   `waveReadLaneFirst` (already per-32-lane-warp on Wave32 hardware), zero `threadId`
+    ///   (93), and zero non-x `threadIdInGroup` (95).
+    /// - Exactly one `dx.op.setMeshOutputCounts` (168) call, in entry block `0`, with constant
+    ///   vertex and primitive counts.
+    /// - At least one reachable `Term::Ret`.
+    ///
+    /// Returns `true` iff the module was transformed; otherwise leaves `self` untouched.
+    pub(crate) fn fold_mesh_wave32(&mut self, passes: u32, i32t: Ty) -> bool {
+        use std::collections::HashSet;
+
+        if !(2..=4).contains(&passes) || self.blocks.is_empty() {
+            return false;
+        }
+        // Zero LDS / uninitialized globals.
+        if self.globals.iter().any(|g| g.init.is_none()) {
+            return false;
+        }
+        if !self.blocks[0].phis.is_empty() {
+            return false;
+        }
+        let old_n = self.blocks.len();
+        let reached = self.reached();
+        // Entry block 0 must have no predecessors.
+        for b in (0..old_n).filter(|&b| reached[b]) {
+            if successors(self.blocks[b].term).contains(&0) {
+                return false;
+            }
+        }
+
+        let effects = self.effects();
+        let mut counts_inst: Option<u32> = None;
+        let mut tid_insts: HashSet<u32> = HashSet::new();
+        let mut ret_count = 0usize;
+
+        for b in (0..old_n).filter(|&b| reached[b]) {
+            if matches!(self.blocks[b].term, Some(Term::Ret)) {
+                ret_count += 1;
+            }
+            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                match &self.insts[i as usize].op {
+                    Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => return false,
+                    Op::Call(f, args) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        let short = name.strip_prefix("dx.op.").unwrap_or(name);
+                        let code = self.dx_code(i);
+                        // Disallow barriers, UAV stores/atomics, discard.
+                        if code == Some(80)
+                            || short == "barrier"
+                            || short == "discard"
+                            || short.starts_with("bufferStore")
+                            || short.starts_with("rawBufferStore")
+                            || short.starts_with("textureStore")
+                            || short.starts_with("atomic")
+                        {
+                            return false;
+                        }
+                        // Disallow all quad ops and any wave op other than waveReadLaneFirst (118).
+                        if short.starts_with("quad")
+                            || (short.starts_with("wave") && code != Some(118))
+                        {
+                            return false;
+                        }
+                        // Strict Effect::Writes whitelist: only standard mesh output intrinsics
+                        // (setMeshOutputCounts, emitIndices, storeVertexOutput*, storePrimitiveOutput*)
+                        // are permitted; rejects allocateRayQuery (178), rayQuery_* (179/180/182),
+                        // UAV stores/atomics, barriers, discard, or any other stateful intrinsic.
+                        if self.class(&effects, i) == opt::Effect::Writes {
+                            let allowed_mesh_write = code == Some(168)
+                                || code == Some(169)
+                                || short.starts_with("storeVertexOutput")
+                                || short.starts_with("storePrimitiveOutput");
+                            if !allowed_mesh_write {
+                                return false;
+                            }
+                        }
+                        // Disallow threadId (93) and non-x threadIdInGroup (95).
+                        if code == Some(93) {
+                            return false;
+                        }
+                        if code == Some(95) {
+                            let comp = args.get(1).and_then(|&a| self.int_value(a));
+                            if comp != Some(0) {
+                                return false;
+                            }
+                            tid_insts.insert(i);
+                        } else if code == Some(96) {
+                            tid_insts.insert(i);
+                        } else if code == Some(168) {
+                            // setMeshOutputCounts must appear once in entry block 0 with constant counts.
+                            if b != 0 || counts_inst.is_some() {
+                                return false;
+                            }
+                            let v_const = args.get(1).is_some_and(|a| matches!(a, V::Const(_)));
+                            let p_const = args.get(2).is_some_and(|a| matches!(a, V::Const(_)));
+                            if !v_const || !p_const {
+                                return false;
+                            }
+                            counts_inst = Some(i);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let Some(counts_inst) = counts_inst else {
+            return false;
+        };
+        if ret_count == 0 || tid_insts.is_empty() {
+            return false;
+        }
+
+        // --- All preconditions verified. Perform exact SSA/CFG transform. ---
+        // 1. Move original block 0's body/term out and allocate `old_entry`.
+        let old_body = std::mem::take(&mut self.blocks[0].body);
+        let old_term = self.blocks[0].term.take();
+        let old_entry = self.new_block();
+
+        // 2. Rewrite original phis referencing predecessor block 0 to reference `old_entry`
+        //    (must happen BEFORE creating `loop_header`'s `iter` phi that references block 0).
+        for b in (1..old_n).filter(|&b| reached[b]) {
+            for &pid in &self.blocks[b].phis {
+                if let Op::Phi(inc) = &mut self.insts[pid as usize].op {
+                    for (_, from) in inc.iter_mut() {
+                        if *from == 0 {
+                            *from = old_entry;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Populate block 0 (`outer_entry`): `setMeshOutputCounts`, single `lane` read,
+        //    and hoisted loop-invariant pure instructions from original block 0.
+        self.blocks[0].body.push(counts_inst);
+        let fty = self.func_ty(i32t, vec![i32t]);
+        self.ptr(fty);
+        let flat_fn = self.function(
+            "dx.op.flattenedThreadIdInGroup.i32",
+            fty,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let op96 = self.i32(96);
+        let lane = self.call(0, flat_fn, vec![op96]);
+
+        let mut hoisted: HashSet<u32> = HashSet::new();
+        let mut old_entry_body: Vec<u32> = Vec::with_capacity(old_body.len());
+        for inst_id in old_body {
+            if inst_id == counts_inst || tid_insts.contains(&inst_id) {
+                continue;
+            }
+            let pure = self.class(&effects, inst_id) == opt::Effect::Pure;
+            let mut deps_ok = pure;
+            if deps_ok {
+                for_each_operand(&self.insts[inst_id as usize].op, |v| {
+                    if let V::Inst(dep) = v
+                        && (tid_insts.contains(&dep) || !hoisted.contains(&dep))
+                    {
+                        deps_ok = false;
+                    }
+                });
+            }
+            if deps_ok {
+                self.blocks[0].body.push(inst_id);
+                hoisted.insert(inst_id);
+            } else {
+                old_entry_body.push(inst_id);
+            }
+        }
+        self.blocks[old_entry].body = old_entry_body;
+        self.blocks[old_entry].term = old_term;
+
+        // 4. Create outer single-warp loop: outer_entry(0) -> loop_header -> old_entry -> ... -> loop_latch -> exit_block.
+        let loop_header = self.new_block();
+        let loop_latch = self.new_block();
+        let exit_block = self.new_block();
+
+        self.terminate(0, Term::Br(loop_header));
+
+        let iter = self.phi(loop_header, i32t);
+        let five = self.i32(5);
+        let base = self.bin(loop_header, Bin::Shl, iter, five);
+        let flat = self.bin(loop_header, Bin::Add, lane, base);
+        self.terminate(loop_header, Term::Br(old_entry));
+
+        let one = self.i32(1);
+        let next_iter = self.bin(loop_latch, Bin::Add, iter, one);
+        let limit = self.i32(passes);
+        let cont = self.cmp(loop_latch, pred::IULT, next_iter, limit);
+        self.terminate(loop_latch, Term::CondBr(cont, loop_header, exit_block));
+
+        self.terminate(exit_block, Term::Ret);
+
+        let zero = self.i32(0);
+        self.set_phi(iter, vec![(zero, 0), (next_iter, loop_latch)]);
+
+        // 5. Remove original tid calls from body blocks, rewrite all uses to `flat`,
+        //    redirect all original `Term::Ret` to `Term::Br(loop_latch)`, and clean
+        //    any unreachable legacy blocks.
+        for b in 1..old_n {
+            if !reached[b] {
+                self.blocks[b].phis.clear();
+                self.blocks[b].body.clear();
+                self.blocks[b].term = Some(Term::Ret);
+                continue;
+            }
+            self.blocks[b].body.retain(|id| !tid_insts.contains(id));
+        }
+        for b in (1..old_n)
+            .filter(|&b| reached[b])
+            .chain(std::iter::once(old_entry))
+        {
+            if matches!(self.blocks[b].term, Some(Term::Ret)) {
+                self.blocks[b].term = Some(Term::Br(loop_latch));
+            }
+            if let Some(Term::CondBr(ref mut c, _, _)) = self.blocks[b].term
+                && let V::Inst(id) = *c
+                && tid_insts.contains(&id)
+            {
+                *c = flat;
+            }
+            let ids: Vec<u32> = self.blocks[b]
+                .phis
+                .iter()
+                .chain(&self.blocks[b].body)
+                .copied()
+                .collect();
+            for id in ids {
+                map_operands(&mut self.insts[id as usize].op, |v| {
+                    if let V::Inst(orig) = *v
+                        && tid_insts.contains(&orig)
+                    {
+                        *v = flat;
+                    }
+                });
+            }
+        }
+        true
+    }
+
+    /// Test-only counts for mesh LocalSize=32 folding verification:
+    /// `(set_mesh_counts_in_block0, total_set_mesh_counts, flat_tid_calls, reached_blocks)`.
+    #[cfg(test)]
+    pub(crate) fn mesh_fold_summary(&self) -> (usize, usize, usize, usize) {
+        let reached = self.reached();
+        let mut counts_b0 = 0;
+        let mut counts_all = 0;
+        let mut flat_calls = 0;
+        let mut n_reached = 0;
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            n_reached += 1;
+            for &i in &blk.body {
+                match self.dx_code(i) {
+                    Some(168) => {
+                        counts_all += 1;
+                        if b == 0 {
+                            counts_b0 += 1;
+                        }
+                    }
+                    Some(96) => flat_calls += 1,
+                    _ => {}
+                }
+            }
+        }
+        (counts_b0, counts_all, flat_calls, n_reached)
+    }
+
     pub fn write(&self) -> Vec<u8> {
         let mut w = Writer::default();
         w.bytes(b"BC\xC0\xDE");
@@ -743,6 +1076,7 @@ impl Module {
         for t in &self.types {
             match t {
                 TypeDef::Void => w.record(2, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Float => w.record(3, &[]),
                 TypeDef::Double => w.record(4, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
@@ -835,6 +1169,7 @@ impl Module {
             match c {
                 Const::Undef => w.record(3, &[]),
                 Const::Int(v) => w.record(4, &[signed(*v)]),
+                Const::Half(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Float(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Aggregate(ids) => {
                     let r: Vec<u64> = ids.iter().map(|&i| const_id(i)).collect();
@@ -1226,5 +1561,90 @@ impl Writer {
     fn finish(mut self) -> Vec<u8> {
         self.align();
         self.words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+}
+
+impl Module {
+    /// The exchange pairs' accesses checked over the module's blocks (`LARP_XCHG_CHECK`,
+    /// `xslots`): `bases[k]` is the first dword of pair `k`, an access goes to pair `k` when
+    /// its group-memory index is that value or that value plus something. Between two
+    /// barriers on any way through the blocks, a pair may be stored by one exchange or read,
+    /// not both: a store to a pair read or stored since the last barrier, or a read of a pair
+    /// stored since it, is a race. Returns a line per race found.
+    pub(crate) fn exchange_races(&self, bases: &[V]) -> Vec<String> {
+        let pair_of = |ptr: V| -> Option<usize> {
+            let V::Inst(g) = ptr else { return None };
+            let Op::Gep(_, _, idx) = &self.insts[g as usize].op else { return None };
+            let &index = idx.last()?;
+            if let Some(k) = bases.iter().position(|&b| b == index) {
+                return Some(k);
+            }
+            let V::Inst(i) = index else { return None };
+            match &self.insts[i as usize].op {
+                Op::Bin(Bin::Add, a, b) => bases.iter().position(|x| x == a || x == b),
+                _ => None,
+            }
+        };
+        let n = self.blocks.len();
+        let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            match blk.term {
+                Some(Term::Br(t)) => succ[b].push(t),
+                Some(Term::CondBr(_, t, f)) => succ[b].extend([t, f]),
+                _ => {}
+            }
+        }
+        // (read since the barrier, stored since the barrier) as bit sets
+        let mut ins: Vec<Option<(u32, u32)>> = vec![None; n];
+        ins[0] = Some((0, 0));
+        let mut races = Vec::new();
+        let mut work: Vec<usize> = vec![0];
+        let mut rounds = 0;
+        while let Some(b) = work.pop() {
+            rounds += 1;
+            if rounds > 200_000 {
+                races.push("no fixpoint".into());
+                break;
+            }
+            let (mut r, mut w) = ins[b].expect("queued with a state");
+            for &i in &self.blocks[b].body {
+                match &self.insts[i as usize].op {
+                    Op::Call(f, _) if self.funcs[*f as usize].name == "dx.op.barrier" => {
+                        r = 0;
+                        w = 0;
+                    }
+                    Op::Store(p, _) => {
+                        if let Some(k) = pair_of(*p) {
+                            if (r | w) & (1 << k) != 0 {
+                                races.push(format!("block {b} inst {i}: store to pair {k} (read {r:b} stored {w:b})"));
+                            }
+                            w |= 1 << k;
+                        }
+                    }
+                    Op::Load(p) => {
+                        if let Some(k) = pair_of(*p) {
+                            if w & (1 << k) != 0 {
+                                races.push(format!("block {b} inst {i}: read of pair {k} stored since the barrier"));
+                            }
+                            r |= 1 << k;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for &s in &succ[b] {
+                let next = match ins[s] {
+                    None => (r, w),
+                    Some((r0, w0)) => (r0 | r, w0 | w),
+                };
+                if ins[s] != Some(next) {
+                    ins[s] = Some(next);
+                    work.push(s);
+                }
+            }
+        }
+        races.sort();
+        races.dedup();
+        races
     }
 }

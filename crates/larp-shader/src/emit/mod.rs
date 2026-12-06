@@ -106,6 +106,8 @@ pub use by_hash::{code_key, rules_for};
 pub mod sites;
 mod container;
 mod counted;
+#[cfg(test)]
+mod f16_tests;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod lower;
@@ -117,17 +119,18 @@ mod shader;
 mod threading;
 pub mod validator;
 mod wave;
+mod xslots;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_uses_wave32, set_host_max_wave};
+pub use lower::{host_native16, host_uses_wave32, set_host_max_wave, set_host_native16};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
+    SLOT_STRIDES_COUNT, SLOT_TABLES, TABLE_CBVS, TABLE_CBVS_MOST, TABLE_CBV_REACH, USER_CBV_ROWS, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
@@ -174,6 +177,131 @@ pub fn loop_report() -> bool {
     })
 }
 
+fn parse_bool_switch(value: Option<&str>, default: bool) -> bool {
+    match value.map(str::trim) {
+        Some(v)
+            if v.eq_ignore_ascii_case("0")
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("no") =>
+        {
+            false
+        }
+        Some(v)
+            if v.eq_ignore_ascii_case("1")
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("yes") =>
+        {
+            true
+        }
+        _ => default,
+    }
+}
+
+/// Adaptive Wave32 mesh shader `LocalSize=32` folding mode (`LARP_MESH_LS32`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MeshLs32 {
+    /// Disabled (unset, `0`/`off`/`false`/`no`): keep console mesh workgroup size (`[128, 1, 1]`).
+    Off = 0,
+    /// Adaptive (`1`/`on`/`true`/`yes`/`auto`): fold proven lane-independent, zero-LDS,
+    /// zero-barrier, zero-UAV-write mesh shaders with compact output storage (`<= 8 KiB`,
+    /// e.g. depth/shadow/lightweight geometry) to `[32, 1, 1]` single-warp multi-pass execution,
+    /// keeping heavy high-attribute G-Buffer / foliage mesh shaders (`> 8 KiB`) at `[128, 1, 1]`
+    /// to preserve SM active-warp latency hiding.
+    Auto = 1,
+    /// Aggressive A/B mode (`all`): fold all proven safe zero-LDS, zero-barrier, zero-UAV-write,
+    /// lane-independent mesh shaders regardless of output byte size.
+    All = 2,
+}
+
+/// Ours: unset is [`MeshLs32::Off`] (upstream's default is `Auto`) until an
+/// A/B on our NVIDIA runs shows the folding is worth a different translation.
+fn parse_mesh_ls32(value: Option<&str>) -> MeshLs32 {
+    match value.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("all") => MeshLs32::All,
+        Some(v)
+            if v.eq_ignore_ascii_case("auto")
+                || v.eq_ignore_ascii_case("1")
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("yes") =>
+        {
+            MeshLs32::Auto
+        }
+        _ => MeshLs32::Off,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_W32_BARRIER_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_MESH_LS32: std::cell::Cell<Option<MeshLs32>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_W32_BARRIER_OPT` (opt-in, default off / `0`; `1`/`on`/`true`/`yes` enables):
+/// compiler-level Wave32 dead `barrier(9)` and redundant LDS synchronization
+/// elimination (intra-block covered/RAR/dead-tail TGSM barriers in
+/// `bitcode::opt::BARRIERS`, same-constant full-word `ds_write` and identical
+/// returnless commutative atomic run coalescing in `lds_left_out`, two-value
+/// `exchange_halves_two` batching, and uniform `v_readfirstlane_b32` elision).
+/// Keyed in the shader cache (`crate::SWITCHES` and `shader_cache::build`).
+pub fn w32_barrier_opt() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_W32_BARRIER_OPT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_switch(std::env::var("LARP_W32_BARRIER_OPT").ok().as_deref(), false))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_W64_XCHG: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_W64_XCHG_DB` (opt-in, default off): a console wave64 program run as two host waves
+/// of 32 that exchange through LDS takes, for each exchange, one of four exchange dword pairs
+/// no thread can still be reading, so an exchange needs no barrier after its loads
+/// (`xslots`); a barrier goes before the stores only where too few pairs are clean. The same
+/// values in every lane. Keyed in the shader cache (`crate::SWITCHES`).
+pub fn w64_xchg_db() -> bool {
+    #[cfg(test)]
+    if let Some((db, _)) = TEST_W64_XCHG.get() {
+        return db;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_switch(std::env::var("LARP_W64_XCHG_DB").ok().as_deref(), false))
+}
+
+/// `LARP_W64_XCHG_MERGE` (opt-in, default off): exchanges between the two host waves of a
+/// console wave merged under one barrier pair: the same boolean balloted again in the same
+/// block takes the first ballot's exchange, two values (a first-lane read's "has a lane" and
+/// value, a double's two dwords) go in one round through two dword pairs, and lane reads of
+/// one lane that follow each other in a block (values that already stand) go in one round,
+/// a pair each. The same values in every lane. Keyed in the shader cache (`crate::SWITCHES`).
+pub fn w64_xchg_merge() -> bool {
+    #[cfg(test)]
+    if let Some((_, merge)) = TEST_W64_XCHG.get() {
+        return merge;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_switch(std::env::var("LARP_W64_XCHG_MERGE").ok().as_deref(), false))
+}
+
+/// `LARP_MESH_LS32` (ours: default [`MeshLs32::Off`]; `auto`/`1` adaptive, `all` folds every
+/// safe mesh): controls Wave32 single-warp `LocalSize=32` folding for formally-proven-safe
+/// mesh shaders. Keyed in the shader cache (`crate::SWITCHES` and `shader_cache::build`).
+pub fn mesh_ls32() -> MeshLs32 {
+    #[cfg(test)]
+    if let Some(mode) = TEST_MESH_LS32.get() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<MeshLs32> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_mesh_ls32(std::env::var("LARP_MESH_LS32").ok().as_deref()))
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
@@ -187,13 +315,100 @@ pub fn loop_report() -> bool {
 ///   32 a first-lane read of two host waves without the round that asks
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
-///   over the blocks above it.
+///   over the blocks above it, 1024 native SM 6.2 16-bit float ops where
+///   the host supports them.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
+}
+
+/// How a legacy multiply (`v_mul_legacy_f32`, `v_mac_legacy_f32`,
+/// `v_mad_legacy_f32`: `0 × anything = +0`) is lowered:
+/// `LARP_SHADER_LEGACY_MUL`:
+/// - unset or `exact`: the zero guard goes only where it cannot change a
+///   bit (an operand that cannot be a zero facing one that cannot be an
+///   infinity or a NaN, and no zero product of the wrong sign).
+/// - `finite`: also where only the sign of a zero result can differ (no
+///   zero meets an infinity or a NaN): LLVM's AMDGPU rule for its own
+///   `fmul_legacy`.
+/// - `fast`: no guard at all, a plain multiply (`0 × inf` is NaN): the
+///   upper bound of what the guards cost, for measuring.
+///
+/// Part of the translation: the shader cache keys on it
+/// ([`crate::SWITCHES`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyMul {
+    Exact,
+    Finite,
+    Fast,
+}
+
+pub fn legacy_mul() -> LegacyMul {
+    static MODE: std::sync::OnceLock<LegacyMul> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_legacy_mul(std::env::var("LARP_SHADER_LEGACY_MUL").ok().as_deref()))
+}
+
+/// Whether scalar loads of a table's constant view at a fixed place in its
+/// table are lowered as constant buffer loads through a root constant
+/// buffer view the host binds at the view's constants ([`TABLE_CBVS`]),
+/// rather than raw loads through the table's list: `LARP_SHADER_TABLE_CBV`
+/// unset or anything but `0`/`off` (on), `0` or `off` (the raw loads, as
+/// before). The same bytes either way.
+///
+/// Part of the translation: the shader cache keys on it
+/// ([`crate::SWITCHES`]).
+pub fn table_cbvs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_table_cbvs(std::env::var("LARP_SHADER_TABLE_CBV").ok().as_deref()))
+}
+
+fn parse_table_cbvs(value: Option<&str>) -> bool {
+    !matches!(value.map(str::trim), Some("0" | "off"))
+}
+
+/// Whether a scalar load of a buffer view (`s_buffer_load_dwordx2` and up,
+/// a view read as raw bytes) at an offset fixed in the code reads up to four
+/// dwords with each raw load, one offset computed for them, rather than one
+/// load and offset a dword: `LARP_SHADER_SMEM_VEC` unset or anything but
+/// `0`/`off` (on), `0` or `off` (a load a dword, as before). The same reads
+/// either way. Part of the translation ([`crate::SWITCHES`]).
+pub fn smem_vectors() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_table_cbvs(std::env::var("LARP_SHADER_SMEM_VEC").ok().as_deref()))
+}
+
+/// The most root signature cost (dwords) a stage's own parameters may take
+/// once it reads tables' constant views as root views ([`TABLE_CBVS`]):
+/// all of D3D12's 64 for a compute program, half for a stage of a graphics
+/// pipeline, which shares them with one other stage. A translation over it
+/// is made again with fewer such views ([`translate`]); one over it with
+/// none is as it always was.
+fn root_cost_most(stage: HwStage) -> u32 {
+    if stage == HwStage::Cs { 64 } else { 32 }
+}
+
+impl HostShader {
+    /// What the root parameters the host makes for this stage cost of a root
+    /// signature's 64 dwords, at most (the host's root signature,
+    /// `larp-gpu` `pipeline::host`): its user data's dwords, two for each
+    /// root view, one for the table of the lists' view
+    /// ([`SLOT_TABLES`]).
+    pub fn root_cost(&self) -> u32 {
+        let views = self.root_cbvs.len() + self.root_uavs.len() + self.table_cbvs.len();
+        let srvs: u32 = self.root_srvs.iter().map(|&s| if s == SLOT_TABLES { 1 } else { 2 }).sum();
+        self.user_data_dwords() + 2 * views as u32 + srvs
+    }
+}
+
+fn parse_legacy_mul(value: Option<&str>) -> LegacyMul {
+    match value.map(str::trim) {
+        Some("fast") => LegacyMul::Fast,
+        Some("finite") => LegacyMul::Finite,
+        _ => LegacyMul::Exact,
+    }
 }
 
 /// `LARP_SHADER_OPT`'s value; every pass when it is unset or
@@ -281,6 +496,14 @@ pub struct HostShader {
     /// the code computes. For the host's diagnostics: the reads past a
     /// view's size.
     pub constant_reads: Vec<(u8, u32, u32, u32)>,
+    /// Tables' constant views the program reads as root constant buffer
+    /// views ([`TABLE_CBVS`]): view n, as (root parameter, dword of the view
+    /// in its table), is `b<TABLE_CBVS + n>` in [`ROOT_CBV_SPACE`], and the
+    /// rows its constants begin at past the view's start are field n of the
+    /// [`USER_CBV_ROWS`] dword of the user data. The host binds each at the
+    /// constants of the table's view there at every bind, on 256 bytes.
+    /// Empty with `LARP_SHADER_TABLE_CBV=0` ([`table_cbvs`]).
+    pub table_cbvs: Vec<(u8, u32)>,
     /// The table entries (root parameter, entry) whose dword the program
     /// takes as a view's heap slot alone: it reads the view's descriptor as
     /// numbers (its size), or reads or writes the view through a handle that
@@ -327,6 +550,21 @@ pub struct UserData {
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let shader = translate_once(container)?;
+    // Tables' constant views read as root views: within the stage's share of
+    // the root signature ([`root_cost_most`]), with fewer of them if need be.
+    let mut shader = shader;
+    while !shader.table_cbvs.is_empty() && shader.root_cost() > root_cost_most(shader.stage) {
+        let over = shader.root_cost() - root_cost_most(shader.stage);
+        let most = shader.table_cbvs.len().saturating_sub((over as usize).div_ceil(2));
+        shader = lower::with_table_cbvs_most(most, || translate_once(container))?;
+    }
+    Ok(shader)
+}
+
+/// [`translate`], with as many tables' constant views read as root views as
+/// [`lower::with_table_cbvs_most`] allows.
+fn translate_once(container: &[u8]) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
     let native = translated_program(&c)?;
@@ -389,6 +627,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         half_views: Vec::new(),
         half_accesses: 0,
         constant_reads: Vec::new(),
+        table_cbvs: Vec::new(),
         slot_views: Vec::new(),
         lds_meetings: [0; 2],
     })
@@ -1023,6 +1262,7 @@ fn emit_program(
         half_accesses: l.half_accesses,
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
+        table_cbvs: l.table_cbvs,
         slot_views: l.slot_views,
     };
     Ok((shader, wave_size))
@@ -1169,4 +1409,36 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod w32_switch_tests {
+    use super::*;
+
+    #[test]
+    fn w32_barrier_opt_defaults_off_and_honors_enable_values() {
+        assert!(!parse_bool_switch(None, false));
+        assert!(!parse_bool_switch(Some(""), false));
+        assert!(!parse_bool_switch(Some("0"), false));
+        assert!(!parse_bool_switch(Some("off"), false));
+        assert!(!parse_bool_switch(Some("FALSE"), false));
+        assert!(!parse_bool_switch(Some(" no "), false));
+        assert!(!parse_bool_switch(Some("invalid"), false));
+        assert!(parse_bool_switch(Some("1"), false));
+        assert!(parse_bool_switch(Some("on"), false));
+        assert!(parse_bool_switch(Some("TRUE"), false));
+        assert!(parse_bool_switch(Some(" yes "), false));
+
+        struct Reset(Option<bool>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_W32_BARRIER_OPT.set(self.0);
+            }
+        }
+        let _guard = Reset(TEST_W32_BARRIER_OPT.get());
+        TEST_W32_BARRIER_OPT.set(Some(false));
+        assert!(!w32_barrier_opt());
+        TEST_W32_BARRIER_OPT.set(Some(true));
+        assert!(w32_barrier_opt());
+    }
 }

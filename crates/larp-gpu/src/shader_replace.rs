@@ -34,6 +34,17 @@
 //! view heap by index, which the layer shows in their slots (`crate::rt`
 //! "heap slots").
 //!
+//! In a run whose lists of screen tiles are wide (`larp_shader::wide_tiles`: a
+//! wide output over 4096 pixels), a replacement that makes or reads them is
+//! taken from `wide-tiles/<hash>.<stage>.dxil` in the folder instead, its form
+//! for the wide words (`tile_word.hlsli`), with the `.views` and `.interface`
+//! beside the 16:9 form.
+//!
+//! With the 2M-slot descriptor heap, every replacement is taken from
+//! `heap-2097152/` (its `wide-tiles/` in a run of wide tiles), its form for
+//! that heap's layout (`view_heap_layout.hlsli`); the heap is that large only
+//! when every usable replacement has that form.
+//!
 //! A program that does not translate has no interface to take. Its
 //! replacement comes with `<hash>.<stage>.interface` ([`Interface`]): the
 //! interface is made from the console's layout and that file
@@ -147,8 +158,11 @@ struct File {
     heap: bool,
     /// Its `.interface` file, for a program that does not translate.
     interface: Option<Interface>,
-    /// Same program and interface compiled for the 2M-slot descriptor heap.
-    wide: Option<Box<File>>,
+    /// Taken in its form for wide lists of screen tiles ([`take_wide_tiles`]).
+    wide_tiles: bool,
+    /// Same program and interface compiled for the 2M-slot descriptor heap
+    /// (`<folder>/`[`LARGE_HEAP`], under its [`WIDE_TILES`] subfolder when `wide_tiles`).
+    large_heap: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -187,7 +201,7 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let file = files().get(&(hash.to_owned(), stage))?;
     if larp_shader::emit::view_heap_limit() == (1 << 21) - 1 {
-        return file.wide.as_deref();
+        return file.large_heap.as_deref();
     }
     Some(file)
 }
@@ -198,6 +212,7 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
 pub fn open() -> Result<(), String> {
     FOLDER
         .get_or_init(|| {
+            wide_tiles();
             if switched_off() {
                 tracing::info!(
                     "shader replacements: off (LARP_SHADER_REPLACE=0), every shader is the translation's"
@@ -218,17 +233,109 @@ fn switched_off() -> bool {
     std::env::var("LARP_SHADER_REPLACE").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "none"))
 }
 
+/// The widest scene whose lists of 16 x 16 screen tiles the title's own words hold (256
+/// tiles a row: x in 8 bits).
+const STOCK_TILE_ROW: u32 = 256 * 16;
+
+/// Makes the words of the title's lists of screen tiles wide for a wide output over
+/// [`STOCK_TILE_ROW`] pixels (`LARP_DISPLAY_WIDE`; `larp_shader::wide_tiles`), before any
+/// program is translated and before the folder is read (the replacements' wide forms are
+/// taken then, [`WIDE_TILES`]). The runner stops when the wide output it asks for is not
+/// applied, so the scene is that wide whenever this is on.
+fn wide_tiles() {
+    // Ours (`LARP_DISPLAY_WIDE`), or upstream's native output asked by the
+    // environment (`LARP_NATIVE_SIZE` / `LARP_RESOLUTION`, read before the settings).
+    let native = || {
+        ["LARP_NATIVE_SIZE", "LARP_RESOLUTION"].iter().find_map(|v| {
+            let s = std::env::var(v).ok()?;
+            let (w, h) = s.trim().split_once(['x', 'X'])?;
+            Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
+        })
+    };
+    let Some((w, h)) = larp_core::display::wide().or_else(native) else {
+        return;
+    };
+    if w <= STOCK_TILE_ROW {
+        return;
+    }
+    larp_shader::wide_tiles::set(true);
+    tracing::info!(
+        width = w,
+        height = h,
+        "shaders: the lists of 16x16 screen tiles hold x in 9 bits and y in 7 (the title's 8 and 8 stop at 4096 pixels)"
+    );
+}
+
+/// The subfolder of the replacements' forms for wide lists of screen tiles (`apps/larp`
+/// `build.rs`: the sources that include `tile_word.hlsli`, compiled with `LARP_WIDE_TILES`).
+const WIDE_TILES: &str = "wide-tiles";
+
+/// The subfolder of the replacements' forms for the 2M-slot descriptor heap (`apps/larp`
+/// `build.rs`: the sources that include `view_heap_layout.hlsli`, compiled with
+/// `LARP_VIEW_HEAP_SIZE=2097152u`), with its own [`WIDE_TILES`] subfolder.
+const LARGE_HEAP: &str = "heap-2097152";
+
+/// With wide lists of screen tiles (`larp_shader::wide_tiles::on`), the files of `files`
+/// whose program makes or reads them in their wide forms, from `dir/`[`WIDE_TILES`]; how
+/// many files were refused there.
+fn take_wide_tiles(dir: &Path, files: &mut HashMap<(String, &'static str), File>) -> u64 {
+    if !larp_shader::wide_tiles::on() {
+        return 0;
+    }
+    let sub = dir.join(WIDE_TILES);
+    let Ok(entries) = std::fs::read_dir(&sub) else {
+        tracing::warn!(
+            folder = %sub.display(),
+            "shader replacements: no forms for wide lists of screen tiles; the replacements that read them see no tile right of x 4096"
+        );
+        return 1;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+    paths.sort();
+    let (mut taken, mut refused) = (0u64, 0u64);
+    for path in paths.into_iter().filter(|p| p.extension().is_some_and(|e| e == "dxil")) {
+        match load(&path) {
+            Ok((key, wide)) => match files.get_mut(&key) {
+                Some(file) => {
+                    file.path = wide.path;
+                    file.bytes = wide.bytes;
+                    file.digest_set = wide.digest_set;
+                    file.bindings = wide.bindings;
+                    file.wide_tiles = true;
+                    taken += 1;
+                }
+                None => tracing::debug!(file = %path.display(), "shader replacement's wide-tiles form without its file; not used"),
+            },
+            Err(why) => {
+                refused += 1;
+                tracing::warn!(file = %path.display(), "shader replacement's wide-tiles form refused: {why}; the 16:9 form is used");
+            }
+        }
+    }
+    tracing::info!(folder = %sub.display(), taken, refused, "shader replacements: forms for wide lists of screen tiles");
+    refused
+}
+
 /// The usable files, read by [`open`] at the start.
 fn files() -> &'static HashMap<(String, &'static str), File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
 }
 
-/// Active replacements that cannot be used with the wide descriptor heap.
-pub(super) fn missing_wide_variants() -> usize {
+/// Active replacements. Each was compiled for a fixed view heap: its null
+/// slot (999,999) and the title's heap view slot are constants in it, for the
+/// 1M-slot heap, and its [`LARGE_HEAP`] form has those of the 2M-slot heap.
+/// With any of them active the host heap must be one of those two sizes.
+pub(super) fn active() -> usize {
+    FOLDER.get().and_then(|folder| folder.as_ref().ok()).map_or(0, HashMap::len)
+}
+
+/// Active replacements that cannot be used with the 2M-slot descriptor heap (no
+/// [`LARGE_HEAP`] form).
+pub(super) fn missing_large_heap_variants() -> usize {
     FOLDER
         .get()
         .and_then(|folder| folder.as_ref().ok())
-        .map_or(0, |files| files.values().filter(|file| file.wide.is_none()).count())
+        .map_or(0, |files| files.values().filter(|file| file.large_heap.is_none()).count())
 }
 
 /// The replacements' folder: `LARP_SHADER_REPLACE` when set (and not
@@ -326,21 +433,27 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
         }
     }
-    // A wide variant inherits the portable file's interface and structure views.
-    // Only installed replacements qualify, so removing one also removes its variant.
+    refused += take_wide_tiles(dir, &mut files);
+    // A large-heap form inherits the 1M-slot file's interface and structure views.
+    // Only installed replacements qualify, so removing one also removes its form.
+    // A file taken in its wide-tiles form takes its large-heap form from that
+    // subfolder too; without it, it has none and the heap stays at 1M slots.
     for file in files.values_mut() {
-        let path = dir.join("heap-2097152").join(file.path.file_name().expect("loaded from the folder"));
+        let name = file.path.file_name().expect("loaded from the folder");
+        let sub = dir.join(LARGE_HEAP);
+        let path = if file.wide_tiles { sub.join(WIDE_TILES).join(name) } else { sub.join(name) };
         if path.is_file() {
             match load(&path) {
-                Ok((_, mut wide)) => {
-                    wide.views.clone_from(&file.views);
-                    wide.interface.clone_from(&file.interface);
-                    wide.heap = file.heap;
-                    file.wide = Some(Box::new(wide));
+                Ok((_, mut large)) => {
+                    large.views.clone_from(&file.views);
+                    large.interface.clone_from(&file.interface);
+                    large.heap = file.heap;
+                    large.wide_tiles = file.wide_tiles;
+                    file.large_heap = Some(Box::new(large));
                 }
                 Err(why) => {
                     refused += 1;
-                    tracing::warn!(file = %path.display(), "wide shader replacement refused: {why}");
+                    tracing::warn!(file = %path.display(), "large-heap shader replacement refused: {why}");
                 }
             }
         }
@@ -500,7 +613,8 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         views: Vec::new(),
         heap: false,
         interface: None,
-        wide: None,
+        wide_tiles: false,
+        large_heap: None,
     };
     Ok(((hash, stage), file))
 }
@@ -817,6 +931,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         half_accesses: 0,
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
+        table_cbvs: Vec::new(),
         slot_views: Vec::new(),
     };
     for p in &native.layout {

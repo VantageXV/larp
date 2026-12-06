@@ -508,23 +508,38 @@ struct Mips {
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(Mips::default))
+    let (ret, evicted) = {
+        let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+        let m = g.get_or_insert_with(Mips::default);
+        let ret = f(m);
+        let evicted = std::mem::take(&mut m.store.evicted);
+        (ret, evicted)
+    };
+    // Drop evicted kept textures (and their `Arc<Hosted>` retirements) outside `MIPS`.
+    drop(evicted);
+    ret
 }
 
 /// Buffers registered and not landed: with none, a request's destination
 /// is title memory, with no look at the map ([`destination`]).
 static BUFFERS: AtomicU64 = AtomicU64::new(0);
 
+/// Lock-free mirrors so `Host::mips_send` skips `OPS` and `MIPS` locks when idle.
+static HAS_OPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static KEPT_COUNT: AtomicU64 = AtomicU64::new(0);
+static TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+
 /// What a drain puts on the queue for the handles (`Host::texture_send`),
 /// in the order queued.
 pub(crate) enum Op {
     /// Detiled levels into a change's texture: per subresource, the
     /// footprint of its bytes in `buffer`.
-    Upload { into: Arc<Hosted>, buffer: ID3D12Resource, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> },
+    /// `bytes`: what the copies write ([`take`]'s bound).
+    Upload { into: Arc<Hosted>, buffer: ID3D12Resource, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>, bytes: u64 },
     /// Levels a change keeps, from the texture the handle showed into the
-    /// change's: (source subresource, destination subresource).
-    Copy { from: Arc<Hosted>, into: Arc<Hosted>, subresources: Vec<(u32, u32)> },
+    /// change's: (source subresource, destination subresource); `bytes`
+    /// as above.
+    Copy { from: Arc<Hosted>, into: Arc<Hosted>, subresources: Vec<(u32, u32)>, bytes: u64 },
     /// `hosted` is the handle's texture from now on: the copies before
     /// this go ahead of the submission whose drain has it, and the slots
     /// showing the handle are made again after them.
@@ -536,12 +551,122 @@ unsafe impl Send for Op {}
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
-    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    queued.extend(ops);
+    if !queued.is_empty() {
+        HAS_OPS.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
-/// What waits for the submission about to start, in order.
+/// The most bytes of copies one submission takes ([`take`]):
+/// `LARP_MIPS_BYTES_PER_SUBMIT` in MB (0: no bound), 64 MB by default.
+fn bytes_per_submission() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let mb = std::env::var("LARP_MIPS_BYTES_PER_SUBMIT").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(64);
+        if mb == 0 { u64::MAX } else { mb << 20 }
+    })
+}
+
+/// The most bytes and subresource copies the takes of one title frame
+/// send together ([`take`]): `LARP_MIPS_BYTES_PER_FRAME` in MB and
+/// `LARP_MIPS_COPIES_PER_FRAME`; 0 (the default): no bound. A burst of
+/// 10,000 copies (a level set's every mip and slice is one) took 10-16 ms
+/// of the graphics queue in one frame. Bounded at 24 MB and 512 copies
+/// (runs n4-n6 of 2026-12-06) those spikes went, but three runs of three
+/// had 300-700 ms CPU hitches in the arrest and map intros (the queued
+/// ops hold their upload memory longer; a title thread was seen making
+/// upload heaps), so the bound is off unless asked for.
+fn per_frame() -> (u64, u64) {
+    static MOST: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let env = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(d);
+        let mb = env("LARP_MIPS_BYTES_PER_FRAME", 0);
+        let copies = env("LARP_MIPS_COPIES_PER_FRAME", 0);
+        (if mb == 0 { u64::MAX } else { mb << 20 }, if copies == 0 { u64::MAX } else { copies })
+    })
+}
+
+/// The frame the takes' sums are of, and its bytes and copies so far
+/// (under [`OPS`]'s lock).
+static FRAME_TAKEN: Mutex<(u64, u64, u64)> = Mutex::new((0, 0, 0));
+
+/// Submissions whose take left ops queued for the next ([`take`]), and the
+/// bytes left so.
+static DEFERRED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// What waits for the submission about to start, in order, up to
+/// [`bytes_per_submission`] of copies (at least one op): a burst of
+/// streamed levels is spread over the next submissions instead of making
+/// one of them copy hundreds of MB. The rest stays queued, in order, ahead
+/// of what is queued later. Nothing is lost by the cut: a handle's slots
+/// are made again only at its `Op::Shows`, which follows its copies in the
+/// queue, so until the submission that takes it they show the texture they
+/// showed (`crate::texevents::hold`, `handle_sent`). The cut falls only
+/// before a copy, so the `Shows` after the last copy taken go with it.
 pub(crate) fn take() -> Vec<Op> {
-    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+    if !HAS_OPS.load(std::sync::atomic::Ordering::Acquire) {
+        return Vec::new();
+    }
+    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    let most = bytes_per_submission();
+    let (frame_bytes, frame_copies) = per_frame();
+    let mut taken_frame = FRAME_TAKEN.lock().unwrap_or_else(|e| e.into_inner());
+    let frame = crate::frame::current();
+    if taken_frame.0 != frame {
+        *taken_frame = (frame, 0, 0);
+    }
+    let mut bytes = 0u64;
+    let cut = queued.iter().position(|op| {
+        let (b, n) = match op {
+            Op::Upload { bytes, copies, .. } => (*bytes, copies.len() as u64),
+            Op::Copy { bytes, subresources, .. } => (*bytes, subresources.len() as u64),
+            Op::Shows { .. } => return false,
+        };
+        if bytes > 0 && bytes.saturating_add(b) > most {
+            return true;
+        }
+        // The frame's bound; the first op of a frame always goes.
+        let (_, fb, fc) = *taken_frame;
+        if (fb > 0 || fc > 0) && (fb.saturating_add(b) > frame_bytes || fc.saturating_add(n) > frame_copies) {
+            return true;
+        }
+        bytes = bytes.saturating_add(b);
+        taken_frame.1 = fb.saturating_add(b);
+        taken_frame.2 = fc.saturating_add(n);
+        false
+    });
+    drop(taken_frame);
+    match cut {
+        Some(at) => {
+            let rest = queued.split_off(at);
+            let taken = std::mem::replace(&mut *queued, rest);
+            DEFERRED[0].fetch_add(1, Relaxed);
+            DEFERRED[1].fetch_add(
+                queued
+                    .iter()
+                    .map(|op| match op {
+                        Op::Upload { bytes, .. } | Op::Copy { bytes, .. } => *bytes,
+                        Op::Shows { .. } => 0,
+                    })
+                    .sum(),
+                Relaxed,
+            );
+            // (HAS_OPS stays: the rest is for the next submission.)
+            taken
+        }
+        None => {
+            HAS_OPS.store(false, std::sync::atomic::Ordering::Release);
+            std::mem::take(&mut *queued)
+        }
+    }
+}
+
+/// Submissions whose take of the handles' copies left some for the next,
+/// and the bytes so left, since the start ([`take`]).
+#[allow(dead_code)]
+pub(crate) fn deferred() -> [u64; 2] {
+    [DEFERRED[0].load(Relaxed), DEFERRED[1].load(Relaxed)]
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -728,6 +853,10 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     }
     add(READS, 1);
     add(READ_BYTES, len);
+    // Allocate and zero-fill the transient buffer outside the global `MIPS`
+    // mutex so multi-MB allocations never block submissions or other workers.
+    let memory = Memory::zeroed(len as usize);
+    let at = memory.at;
     with_mips(|m| {
         let mut check = None;
         let change = match mip_record(m, handle) {
@@ -779,8 +908,6 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                 }
             }
         };
-        let memory = Memory::zeroed(len as usize);
-        let at = memory.at;
         m.buffers.insert(
             at as usize,
             Buffer { handle, change, offset, memory, landed: BTreeMap::new(), covered: 0, failed: false, check },
@@ -905,7 +1032,8 @@ pub(crate) fn view_of(resource: &[u32; 14], desc: &[u32; 16], slot: u64, via_dev
         }
     });
     if slot != 0 {
-        crate::descriptor::write_mip_view(slot, View::Placed(false, *resource, *desc));
+        let (resource, desc) = crate::descriptor::normal_placed(false, *resource, *desc);
+        crate::descriptor::write_mip_view(slot, View::Placed(false, resource, desc));
     }
 }
 
@@ -1071,7 +1199,7 @@ pub fn landed(into: Destination, ok: bool) {
     };
     // SAFETY: every byte of it has landed.
     let bytes = unsafe { b.memory.bytes() };
-    let (id, d, shape, new, origin) = match work {
+    let (id, d, shape, new, origin, hosted) = match work {
         Work::Check(check, image) => {
             let image = shifted_image(image);
             let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DETILED_BYTES, true);
@@ -1082,9 +1210,18 @@ pub fn landed(into: Destination, ok: bool) {
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
-            (id, d, shape, new, origin)
+            (id, d, shape, new, origin, hosted)
         }
     };
+    // The change's host texture, made here on the landing thread before
+    // its upload is queued, not by the submitting thread's drain
+    // (`Host::mips_send`) inside the title's submission: placing it may
+    // make a heap (tens of ms), and a burst of streamed changes made the
+    // submission wait hundreds. (No memory for it: the drain finds none,
+    // as before.)
+    if d.upload.is_some() {
+        let _ = hosted.texture(crate::texevents::Maker::Thread);
+    }
     if d.misplaced {
         let (offset, size) = (b.offset, b.memory.len);
         premise(PLACE, || {
@@ -1207,21 +1344,8 @@ fn subresource(shape: &Shape, hosted: &Hosted, level: u32, slice: u32) -> Option
 /// rows, the bytes of a row with no padding, and its bytes.
 fn footprint(d: &D3D12_RESOURCE_DESC, sub: u32) -> Option<(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> {
     let host = crate::host::host()?;
-    let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-    let (mut rows, mut row_bytes, mut bytes) = (0u32, 0u64, 0u64);
-    // SAFETY: outputs for one subresource.
-    unsafe {
-        host.device.GetCopyableFootprints(
-            d,
-            sub,
-            1,
-            0,
-            Some(&mut footprint),
-            Some(&mut rows),
-            Some(&mut row_bytes),
-            Some(&mut bytes),
-        );
-    }
+    let f = crate::host::copyable_footprints(&host.device, d, sub, 1);
+    let (footprint, rows, row_bytes, bytes) = (f.0[0], f.1[0], f.2[0], f.3);
     (bytes != u64::MAX && bytes > 0).then_some((footprint, rows, row_bytes, bytes))
 }
 
@@ -1333,7 +1457,10 @@ fn detile(
     if parts.is_empty() {
         return d;
     }
-    let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
+    let making = std::time::Instant::now();
+    let upload = crate::texevents::upload_memory(total);
+    UPLOAD_US.set(UPLOAD_US.get() + making.elapsed().as_micros() as u64);
+    let Some((buffer, at, data)) = upload else {
         add(NO_UPLOAD, 1);
         return d;
     };
@@ -1385,7 +1512,7 @@ fn detile(
         }
     }
     if !copies.is_empty() {
-        d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies });
+        d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies, bytes: total });
         d.base = data.wrapping_sub(at as usize).cast_const();
     }
     d
@@ -1494,9 +1621,10 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                     premise(PLACE, || format!("handle {handle:#x}: {lacking} pieces of the levels it keeps are not in its texture"));
                 }
                 add(CARD_COPIES, subresources.len() as u64);
+                #[cfg(feature = "diagnostics")]
                 add(CARD_BYTES, bytes);
                 if !subresources.is_empty() {
-                    ops.push(Op::Copy { from: old.clone(), into: hosted.clone(), subresources });
+                    ops.push(Op::Copy { from: old.clone(), into: hosted.clone(), subresources, bytes });
                 }
             }
             None => {
@@ -1533,6 +1661,9 @@ fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
     queued.extend(ops);
+    if !queued.is_empty() {
+        HAS_OPS.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -1600,6 +1731,8 @@ struct Store {
     going: VecDeque<(u64, u64, u64)>,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: u64,
+    /// Evicted entries staged to be dropped after releasing `MIPS`.
+    evicted: Vec<Stored>,
 }
 
 impl Store {
@@ -1625,6 +1758,7 @@ impl Store {
         }
         if s.users == 0 {
             self.kept.remove(&s.since);
+            KEPT_COUNT.store(self.kept.len() as u64, Relaxed);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(FROM_KEPT, 1);
         } else {
@@ -1646,10 +1780,13 @@ impl Store {
                 return false;
             }
             self.kept.remove(&s.since);
+            KEPT_COUNT.store(self.kept.len() as u64, Relaxed);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        if let Some(old) = self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes }) {
+            self.evicted.push(old);
+        }
         true
     }
 
@@ -1669,6 +1806,7 @@ impl Store {
         self.tick += 1;
         (s.since, s.bytes) = (self.tick, bytes);
         self.kept.insert(self.tick, name);
+        KEPT_COUNT.store(self.kept.len() as u64, Relaxed);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
         self.trim();
@@ -1689,6 +1827,7 @@ impl Store {
             return;
         }
         self.looked = frame;
+        TRIM_FRAME.store(frame, Relaxed);
         let Some(f) = crate::cardmem::figures() else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             while self.drop_oldest(frame).is_some() {}
@@ -1723,14 +1862,18 @@ impl Store {
     /// bytes, none with nothing kept.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
+        KEPT_COUNT.store(self.kept.len() as u64, Relaxed);
         let s = self.by_name.remove(&name)?;
-        self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-        self.going.push_back((crate::host::started(), frame, s.bytes));
+        let bytes = s.bytes;
+        self.kept_bytes = self.kept_bytes.saturating_sub(bytes);
+        self.going.push_back((crate::host::started(), frame, bytes));
         add(DROPPED, 1);
-        add(DROPPED_BYTES, s.bytes);
+        add(DROPPED_BYTES, bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
-        crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
-        Some(s.bytes)
+        crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, bytes);
+        // Defer dropping `Stored` (and retiring `Arc<Hosted>`) until `MIPS` is unlocked.
+        self.evicted.push(s);
+        Some(bytes)
     }
 }
 
@@ -1777,6 +1920,9 @@ pub(crate) fn kept_bytes() -> u64 {
 /// The store's look at the card's memory once a submission
 /// (`Host::mips_send`).
 pub(crate) fn submission() {
+    if KEPT_COUNT.load(Relaxed) == 0 || TRIM_FRAME.load(Relaxed) == crate::frame::current() {
+        return;
+    }
     with_mips(|m| m.store.trim());
 }
 
@@ -1886,6 +2032,79 @@ thread_local! {
     static NOTES: std::cell::RefCell<Vec<(u64, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// The threads that make loaded textures' host textures for the place
+/// (`LARP_PLACE_MAKERS`, 4 by default; 0: the placing thread makes each,
+/// as before). A scene's place hands out thousands of loaded textures on
+/// one title thread, and each host texture is a placed resource the host
+/// makes through vkd3d-proton and Wine's thunks: the title's main thread
+/// waited for the place 300-700 ms in the arrest intro with the placing
+/// thread inside `CreatePlacedResource`. Whoever needs a texture before a
+/// maker has made it (a drain's upload, a slot's view) makes it or waits
+/// for the maker that is (`Hosted::texture`: one `OnceLock`), so nothing
+/// sees a texture that is not there.
+fn make_placed(hosted: &Arc<Hosted>) {
+    static MAKERS: std::sync::OnceLock<Option<std::sync::mpsc::Sender<Arc<Hosted>>>> = std::sync::OnceLock::new();
+    let sender = MAKERS.get_or_init(|| {
+        let n = std::env::var("LARP_PLACE_MAKERS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(4);
+        if n == 0 {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<Arc<Hosted>>();
+        let rx = Arc::new(Mutex::new(rx));
+        for i in 0..n {
+            let rx = rx.clone();
+            let spawned = std::thread::Builder::new().name(format!("larp-place-maker-{i}")).spawn(move || {
+                loop {
+                    let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok(hosted) = job else { return };
+                    let _ = hosted.texture(crate::texevents::Maker::Thread);
+                }
+            });
+            if spawned.is_err() {
+                return None;
+            }
+        }
+        Some(tx)
+    });
+    match sender {
+        Some(tx) if tx.send(hosted.clone()).is_ok() => {}
+        _ => {
+            let _ = hosted.texture(crate::texevents::Maker::Thread);
+        }
+    }
+}
+
+/// The place's costs since the last line ([`place_line`]): loaded textures
+/// handed out, their whole time on the placing thread (µs), of it the
+/// detiling's (µs) and the upload memory's making (µs), the slowest one
+/// (µs); the objects asked for at loaded handles and their time (µs).
+static PLACE_TIMES: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+thread_local! {
+    /// µs this thread spent making upload memory in [`detile`].
+    static UPLOAD_US: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The line of the place's costs, per second (said when textures were
+/// handed out).
+pub(crate) fn place_line() {
+    let c: [u64; 7] = std::array::from_fn(|i| PLACE_TIMES[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    if c[0] == 0 && c[5] == 0 {
+        return;
+    }
+    tracing::info!(
+        "place: {} loaded textures handed out in {:.1} ms (detiling {:.1} ms, of it upload memory made {:.1} ms; \
+         the slowest {:.2} ms); {} objects asked at loaded handles in {:.1} ms",
+        c[0],
+        c[1] as f64 / 1e3,
+        c[2] as f64 / 1e3,
+        c[3] as f64 / 1e3,
+        c[4] as f64 / 1e3,
+        c[5],
+        c[6] as f64 / 1e3,
+    );
+}
+
 /// A handle for loaded texture `l`, its texture complete at once: the bytes
 /// at `l.memory` are detiled here, on the calling thread, into upload
 /// memory by the full layout of `l.desc` (the levels and places the texture
@@ -1896,6 +2115,17 @@ thread_local! {
 /// (`crate::texevents::Hosted::for_loaded`). Its range is noted for this
 /// thread's place ([`placed_pages`]). Never 0.
 pub fn hand_out_loaded(l: &Loaded) -> u64 {
+    let began = std::time::Instant::now();
+    let handle = hand_out_loaded_now(l);
+    let us = began.elapsed().as_micros() as u64;
+    let o = std::sync::atomic::Ordering::Relaxed;
+    PLACE_TIMES[0].fetch_add(1, o);
+    PLACE_TIMES[1].fetch_add(us, o);
+    PLACE_TIMES[4].fetch_max(us, o);
+    handle
+}
+
+fn hand_out_loaded_now(l: &Loaded) -> u64 {
     let _zone = larp_tracy::zone!("mips: a loaded texture handed out");
     add(LOADED_HANDED, 1);
     let key = crate::resource::placed_desc_key(&l.desc);
@@ -1939,7 +2169,11 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     match (&shape, &hosted) {
         (Some(shape), Some(hosted)) if !bytes.is_empty() => {
             let mips = shape.layout().desc.mips;
+            let detiling = std::time::Instant::now();
+            let upload_before = UPLOAD_US.get();
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
+            PLACE_TIMES[2].fetch_add(detiling.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+            PLACE_TIMES[3].fetch_add(UPLOAD_US.get() - upload_before, std::sync::atomic::Ordering::Relaxed);
             let layout = shape.layout();
             let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
             let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
@@ -1956,6 +2190,11 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 && let Some(loading) = record.loaded.as_mut()
             {
                 loading.unsent = Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() });
+            }
+            // Made off the title's submission (as at a change's landing):
+            // by the place's makers ([`make_placed`]), or here.
+            if d.upload.is_some() {
+                make_placed(hosted);
             }
             ops.extend(d.upload);
             ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
@@ -1982,6 +2221,9 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
             crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
             queued.extend(ops);
+            if !queued.is_empty() {
+                HAS_OPS.store(true, std::sync::atomic::Ordering::Release);
+            }
         }
         handle
     });
@@ -2038,6 +2280,14 @@ pub(crate) enum AtHandle {
 /// names the handle from here until [`object_gone`] (also when its texture
 /// cannot be made: then it is gone here).
 pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHandle {
+    let began = std::time::Instant::now();
+    let answer = object_asked_now(handle, words, layout);
+    PLACE_TIMES[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    PLACE_TIMES[6].fetch_add(began.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    answer
+}
+
+fn object_asked_now(handle: u64, words: &[u32; 14], layout: u32) -> AtHandle {
     let hosted = with_mips(|m| {
         let r = match record(m, handle) {
             Ok(r) => r,
@@ -2415,13 +2665,14 @@ fn plan(shape: &Shape, hosted: &Hosted, level: u32) -> Option<Plan> {
     let (mut total, mut rows, mut row_bytes) = (0u64, 0u32, 0u64);
     for slice in 0..slices {
         let sub = subresource(shape, hosted, level, slice)?;
-        let mut f = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-        let mut bytes = 0u64;
         total = total.next_multiple_of(PLACEMENT);
-        // SAFETY: outputs for one subresource.
-        unsafe {
-            host.device.GetCopyableFootprints(d, sub, 1, total, Some(&mut f), Some(&mut rows), Some(&mut row_bytes), Some(&mut bytes));
-        }
+        // (At base offset `total`, on the placement alignment: the offset
+        // at base 0 moved by it.)
+        let kept = crate::host::copyable_footprints(&host.device, d, sub, 1);
+        let mut f = kept.0[0];
+        f.Offset += total;
+        (rows, row_bytes) = (kept.1[0], kept.2[0]);
+        let bytes = kept.3;
         if bytes == u64::MAX || bytes == 0 {
             return None;
         }
@@ -2609,6 +2860,7 @@ const READS: usize = 5;
 const READ_BYTES: usize = 6;
 const DETILED_BYTES: usize = 7;
 const CARD_COPIES: usize = 8;
+#[cfg(feature = "diagnostics")]
 const CARD_BYTES: usize = 9;
 const VIEWS: usize = 10;
 const VIEWS_DEVICE: usize = 11;

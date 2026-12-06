@@ -335,6 +335,23 @@ pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     aspect_viewport_for(buf, win)
 }
 
+/// `vp`, a plane's viewport in a picture of `size`, narrowed to the
+/// interface's band of a wide picture (`larp_core::display::ui_band`);
+/// `vp` as it is without one.
+fn banded(vp: D3D12_VIEWPORT, size: [u32; 2]) -> D3D12_VIEWPORT {
+    match larp_core::display::ui_band(size[0], size[1]) {
+        Some(band) => band_viewport(vp, size[0], band),
+        None => vp,
+    }
+}
+
+/// The part of `vp` (in a picture `width` wide) that the band (`left`,
+/// `band` pixels of the picture) covers.
+fn band_viewport(vp: D3D12_VIEWPORT, width: u32, (left, band): (u32, u32)) -> D3D12_VIEWPORT {
+    let scale = vp.Width / width as f32;
+    D3D12_VIEWPORT { TopLeftX: vp.TopLeftX + left as f32 * scale, Width: band as f32 * scale, ..vp }
+}
+
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
@@ -389,8 +406,17 @@ pub(crate) fn record(
             MinDepth: 0.0,
             MaxDepth: 1.0,
         });
-        if blend && !crate::hud_layout::active()
-            && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
+        // A plane laid over a wide picture (`LARP_DISPLAY_WIDE`), the
+        // interface or a video, is 16:9: it goes into the interface's band
+        // in the middle when `LARP_UI_LETTERBOX` asks for one, else over the
+        // whole width; the picture beside it left as it is.
+        if blend {
+            vp = banded(vp, size);
+        }
+        // Upstream's native output (`LARP_RESOLUTION=3440x1440`, never with
+        // `LARP_DISPLAY_WIDE`): a 16:9 legacy UI plane centred at its aspect,
+        // unless its live HUD layout (`hud_layout`) places the HUD itself.
+        if blend && !crate::hud_layout::active() && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
             let source = plane.GetDesc();
             if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
                 let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
@@ -413,6 +439,17 @@ pub(crate) fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plane_over_a_wide_picture_is_banded() {
+        let whole = D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: 5120.0, Height: 1440.0, MinDepth: 0.0, MaxDepth: 1.0 };
+        let vp = band_viewport(whole, 5120, (1280, 2560));
+        assert_eq!((vp.TopLeftX, vp.Width, vp.TopLeftY, vp.Height), (1280.0, 2560.0, 0.0, 1440.0));
+        // Inside a pillarboxed viewport, the band scales with it.
+        let half = D3D12_VIEWPORT { TopLeftX: 100.0, Width: 2560.0, ..whole };
+        let vp = band_viewport(half, 5120, (1280, 2560));
+        assert_eq!((vp.TopLeftX, vp.Width), (740.0, 1280.0));
+    }
 
     #[test]
     fn aspect_viewport_matches_16_9_and_letterboxes_16_10_and_21_9() {

@@ -219,8 +219,29 @@ struct Mode {
 }
 const _: () = assert!(size_of::<Mode>() == 32);
 
-/// Report the native mode selected at startup. Other profiles keep the
-/// console's default 4K display. The title enumerates one mode at 60 Hz.
+/// The size of the display the console reports: 3840x2160 (a console
+/// reports the television it is plugged into: a Series X on a 1080p set
+/// lists a 1080p mode), the wide size of `LARP_DISPLAY_WIDE`
+/// (`larp_core::display::wide`), whose output the title's image is
+/// patched for, or upstream's native output (`larp_core::NATIVE_OUTPUT`,
+/// `LARP_RESOLUTION=3440x1440`; never set together with a wide size).
+/// shortcut: not yet the host display's own size; make it so once a title
+/// is seen to render for the mode it is given.
+pub(crate) fn display_size() -> (u32, u32) {
+    static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let size = larp_core::display::wide()
+            .or_else(|| larp_core::NATIVE_OUTPUT.get().copied())
+            .unwrap_or((3840, 2160));
+        tracing::info!(width = size.0, height = size.1, "display: the mode reported to the title");
+        size
+    })
+}
+
+/// The console's mode list: one mode of [`display_size`] at 60 Hz (the
+/// title looks for a 120 Hz one to allow 120 Hz frame intervals).
+/// shortcut: fixed mode, not the host display's; report the host's rates if
+/// a title paces by them.
 extern "system" fn modes(
     _: This,
     _format: u32,
@@ -240,7 +261,7 @@ extern "system" fn modes(
         return MORE_DATA;
     }
     *count = 1;
-    let (width, height) = larp_core::NATIVE_OUTPUT.get().copied().unwrap_or((3840, 2160));
+    let (width, height) = display_size();
     let mode = Mode {
         width,
         height,

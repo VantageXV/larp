@@ -17,10 +17,12 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+mod precompile;
 mod run;
 mod shader;
 mod subrender;
 mod translate;
+mod wide;
 mod ziplogs;
 
 use std::path::PathBuf;
@@ -101,6 +103,55 @@ enum Command {
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<usize>,
+    },
+    /// Translate every shader of the game's files into the shader cache as
+    /// a run does, and add the pipelines no run has listed yet (compute, and
+    /// graphics in their siblings' places) to the list the next start
+    /// prewarms. Run with the environment of the runs it is for (the
+    /// translation's key reads the host device and the `LARP_` switches).
+    /// Defaults to the game directory (`LARP_GAME_DIR`); in a folder only
+    /// `shaders.rpf`, `.exe` and `.dll` files are read unless `--all`.
+    Precompile {
+        paths: Vec<PathBuf>,
+        /// Read every file under the folders (up to 2 GiB each).
+        #[arg(long)]
+        all: bool,
+        /// Worker threads (default: every logical core).
+        #[arg(long)]
+        jobs: Option<usize>,
+        /// Graphics creations made per unlisted vertex, pixel or mesh
+        /// shader, in its siblings' places (0: none).
+        #[arg(long, default_value_t = 4)]
+        variants: usize,
+        /// Translate only: leave the list of creations as it is.
+        #[arg(long)]
+        no_records: bool,
+        /// At most this many containers of each file, spread evenly over
+        /// it (a sample, to check the pass).
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Translate (and list) only: do not then create every listed
+        /// pipeline into its blob (from the blob when it serves, else
+        /// compiled and written anew).
+        #[arg(long)]
+        no_pipelines: bool,
+        /// Quad mask variants created beside the listed pipelines: `seen`
+        /// (default: those a run's draw asked for, and their state classes;
+        /// `gbuffer` is the same) or `all` (every listed graphics pipeline
+        /// with a pixel stage). Default from LARP_PRECOMPILE_QUADS.
+        #[arg(long)]
+        quads: Option<String>,
+        /// Then count the blobs of this host's folder (cache/pipelines/blobs-<host>
+        /// only) that no listed pipeline nor quad mask variant reaches; with
+        /// --yes, delete them.
+        #[arg(long)]
+        prune: bool,
+        /// Only --prune: no translation, list or creation (implies --prune).
+        #[arg(long)]
+        prune_only: bool,
+        /// Let --prune delete (without it: a dry run, counts only).
+        #[arg(long)]
+        yes: bool,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -235,6 +286,31 @@ fn main() -> Result<()> {
                 card_budget,
                 &title_args,
             )
+        }
+        Command::Precompile {
+            paths,
+            all,
+            jobs,
+            variants,
+            no_records,
+            limit,
+            no_pipelines,
+            quads,
+            prune,
+            prune_only,
+            yes,
+        } => {
+            let quads = quads
+                .or_else(|| std::env::var("LARP_PRECOMPILE_QUADS").ok())
+                .unwrap_or_else(|| "seen".to_owned());
+            let quads = larp_hle::modules::d3d12x::precompile::Quads::parse(&quads)
+                .ok_or_else(|| anyhow::anyhow!("--quads {quads}: seen, gbuffer or all"))?;
+            let prune = match (prune || prune_only, yes) {
+                (false, _) => precompile::Prune::No,
+                (true, false) => precompile::Prune::DryRun,
+                (true, true) => precompile::Prune::Delete,
+            };
+            precompile::run(paths, all, jobs, variants, !no_records, limit, !no_pipelines, quads, prune, prune_only)
         }
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),

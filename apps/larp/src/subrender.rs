@@ -646,7 +646,25 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         return;
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
-    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else { return };
+    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else {
+        // `LARP_ASYNC_COMPUTE=0` with the build's five threads: async
+        // compute off alone, to tell its cost from that of the threads.
+        if std::env::var_os("LARP_ASYNC_COMPUTE").is_some_and(|v| v == "0") {
+            let site = &s.async_compute;
+            let mut new = site.old.to_vec();
+            if let Some(last) = new.last_mut() {
+                *last = 0;
+            }
+            // SAFETY: the table is for this exact image (its hash), mapped
+            // at `base`; the patch compares the bytes it replaces, and no
+            // title code runs yet.
+            match unsafe { larp_loader::patch(base + site.rva, site.old, &new) } {
+                Ok(()) => tracing::info!("recording threads: the build's {BUILT}; async compute off (LARP_ASYNC_COMPUTE=0)"),
+                Err(e) => tracing::warn!("recording threads: async compute's switch at title+{:#x} not patched: {e}", site.rva),
+            }
+        }
+        return;
+    };
     let added = &s.added[..threads - BUILT];
     let Some(tls) = larp_loader::title_tls_index() else {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");

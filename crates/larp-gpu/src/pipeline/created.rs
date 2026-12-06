@@ -28,7 +28,10 @@
 //! Three files beside the pipelines' blobs. [`FILE`]: [`TAG`], then each record
 //! behind its length. [`SHADERS_FILE`]: the containers the records name.
 //! [`QUADS_FILE`]: the keys of the pipelines a draw asked a quad mask
-//! variant of, which the title says only at the draw ([`note_quad`]). A
+//! variant of, which the title says only at the draw ([`note_quad`]).
+//! [`DRAWN_FILE`]: the keys of the graphics pipelines (quad mask variants
+//! included) a draw of some run actually asked for ([`note_drawn`]), in the
+//! order first asked: the start makes and keeps these (`make::listed`). A
 //! run appends what the files lack; creations are told apart by the key a
 //! title pipeline has across runs (`make::key_of`: the title's bytes can
 //! differ in their padding). The creating thread only puts its record
@@ -60,7 +63,7 @@ const SHADERS_TAG: &[u8; 8] = b"VICPSHD1";
 const CATALOG_BUFFER_CAPACITY: usize = 64 * 1024;
 /// The keys of the pipelines a draw asked a quad mask variant of, a line each.
 const QUADS_FILE: &str = "quad-pipelines.txt";
-/// The keys of the graphics pipelines a draw actually used, a line each.
+/// The keys of the pipelines a draw asked for, a line each, first asked first.
 const DRAWN_FILE: &str = "drawn-pipelines.txt";
 
 /// The stages a record names, by their number in it.
@@ -162,8 +165,12 @@ struct Noted {
 
 impl Noted {
     fn note(&mut self, key: &str, record: &Record, shaders: &[Arc<Shader>]) {
+        self.note_body(key, || record.body(), shaders);
+    }
+
+    fn note_body(&mut self, key: &str, body: impl FnOnce() -> Vec<u8>, shaders: &[Arc<Shader>]) {
         if self.keys.insert(key.to_owned()) {
-            self.fresh.push((key.to_owned(), record.body()));
+            self.fresh.push((key.to_owned(), body()));
             for shader in shaders {
                 if self.shaders.insert(shader.hash.clone()) {
                     self.fresh_shaders.push(Arc::clone(shader));
@@ -187,6 +194,17 @@ pub(crate) fn note(key: &str, record: &Record, shaders: &[Arc<Shader>]) {
     noted.get_or_insert_with(Noted::default).note(key, record, shaders);
 }
 
+/// The offline precompiler's creation `listed` (`super::precompile`), of
+/// `shaders` (the containers it names, in order): put aside for the next
+/// save as a record the title's call would have written; its key.
+pub(crate) fn note_listed(listed: &Listed, shaders: &[Arc<Shader>]) -> Option<String> {
+    super::blobs::dir()?;
+    let key = listed.key();
+    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    noted.get_or_insert_with(Noted::default).note_body(&key, || listed.body(), shaders);
+    Some(key)
+}
+
 /// A draw asked for the quad mask variant of the pipeline with `key`.
 pub(crate) fn note_quad(key: &str) {
     if super::blobs::dir().is_none() {
@@ -199,8 +217,8 @@ pub(crate) fn note_quad(key: &str) {
     }
 }
 
-/// A draw asked for the graphics pipeline with `key` (called at most once per
-/// pipeline per run from `make::ready`).
+/// A draw asked for the pipeline with `key` (a quad mask variant's own key
+/// included) for the first time this run.
 pub(crate) fn note_drawn(key: &str) {
     if super::blobs::dir().is_none() {
         return;
@@ -214,22 +232,14 @@ pub(crate) fn note_drawn(key: &str) {
 
 /// Whether anything waits for a save.
 pub(crate) fn waiting() -> bool {
-    NOTED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|n| {
-            !n.fresh.is_empty()
-                || !n.fresh_shaders.is_empty()
-                || !n.fresh_quads.is_empty()
-                || !n.fresh_drawn.is_empty()
-        })
+    NOTED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|n| {
+        !n.fresh.is_empty() || !n.fresh_shaders.is_empty() || !n.fresh_quads.is_empty() || !n.fresh_drawn.is_empty()
+    })
 }
 
 /// The files as the saves of this run know them: the keys of the list's
 /// records, the hashes of the stored containers, each file's length up to
-/// its last whole record, the pipelines with a quad mask variant, and the
-/// graphics pipelines draws asked for.
+/// its last whole record, and the pipelines with a quad mask variant.
 struct Disk {
     keys: HashSet<String>,
     whole: u64,
@@ -248,15 +258,17 @@ impl Disk {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(error),
         };
-        let (records, whole) = parse(&bytes);
+        let mut keys = HashSet::new();
+        let whole = visit_listed(&bytes, |record| { keys.insert(record.key()); });
+        drop(bytes);
         let (shaders, shaders_whole) = shader_index(&dir.join(SHADERS_FILE))?;
         Ok(Self {
-            keys: records.iter().map(Listed::key).collect(),
+            keys,
             whole,
             shaders,
             shaders_whole,
-            quads: read_key_file(dir, QUADS_FILE),
-            drawn: read_key_file(dir, DRAWN_FILE),
+            quads: read_quads(dir),
+            drawn: read_lines(&dir.join(DRAWN_FILE)).into_iter().collect(),
         })
     }
 }
@@ -343,12 +355,17 @@ fn save_to(
     if fresh.is_empty() && fresh_shaders.is_empty() && fresh_quads.is_empty() && fresh_drawn.is_empty() {
         return None;
     }
-    let put_back = |new_shaders, new, new_quads: Vec<String>, new_drawn: Vec<String>| {
+    // The drawn keys go back on any failure below, whatever else failed.
+    let put_back_drawn = |new_drawn: Vec<String>| {
+        if let Some(noted) = noted.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            noted.fresh_drawn.extend(new_drawn);
+        }
+    };
+    let put_back = |new_shaders, new, new_quads: Vec<String>| {
         if let Some(noted) = noted.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             noted.fresh_shaders.extend::<Vec<_>>(new_shaders);
             noted.fresh.extend::<Vec<_>>(new);
             noted.fresh_quads.extend(new_quads);
-            noted.fresh_drawn.extend(new_drawn);
         }
     };
     let disk = match disk {
@@ -356,7 +373,8 @@ fn save_to(
         slot => match Disk::read(dir) {
             Ok(index) => slot.insert(index),
             Err(error) => {
-                put_back(fresh_shaders, fresh, fresh_quads, fresh_drawn);
+                put_back(fresh_shaders, fresh, fresh_quads);
+                put_back_drawn(fresh_drawn);
                 return Some(Err(error));
             }
         },
@@ -372,7 +390,8 @@ fn save_to(
                 disk.shaders.extend(new_shaders.iter().map(|s| s.hash.clone()));
             }
             Err(e) => {
-                put_back(new_shaders, new, new_quads, new_drawn);
+                put_back(new_shaders, new, new_quads);
+                put_back_drawn(new_drawn);
                 return Some(Err(e));
             }
         }
@@ -381,7 +400,8 @@ fn save_to(
         match append(&dir.join(FILE), disk.whole, TAG, new.iter().map(|(_, body)| body.as_slice())) {
             Ok(whole) => disk.whole = whole,
             Err(e) => {
-                put_back(Vec::new(), new, new_quads, new_drawn);
+                put_back(Vec::new(), new, new_quads);
+                put_back_drawn(new_drawn);
                 return Some(Err(e));
             }
         }
@@ -389,25 +409,20 @@ fn save_to(
     let count = new.len();
     disk.keys.extend(new.into_iter().map(|(key, _)| key));
     if !new_quads.is_empty() {
-        let written = OpenOptions::new().create(true).append(true).open(dir.join(QUADS_FILE)).and_then(|mut file| {
-            file.write_all(new_quads.iter().map(|key| format!("{key}\n")).collect::<String>().as_bytes())
-        });
-        match written {
+        match append_lines(&dir.join(QUADS_FILE), &new_quads) {
             Ok(()) => disk.quads.extend(new_quads),
             Err(e) => {
-                put_back(Vec::new(), Vec::new(), new_quads, new_drawn);
+                put_back(Vec::new(), Vec::new(), new_quads);
+                put_back_drawn(new_drawn);
                 return Some(Err(e));
             }
         }
     }
     if !new_drawn.is_empty() {
-        let written = OpenOptions::new().create(true).append(true).open(dir.join(DRAWN_FILE)).and_then(|mut file| {
-            file.write_all(new_drawn.iter().map(|key| format!("{key}\n")).collect::<String>().as_bytes())
-        });
-        match written {
+        match append_lines(&dir.join(DRAWN_FILE), &new_drawn) {
             Ok(()) => disk.drawn.extend(new_drawn),
             Err(e) => {
-                put_back(Vec::new(), Vec::new(), Vec::new(), new_drawn);
+                put_back_drawn(new_drawn);
                 return Some(Err(e));
             }
         }
@@ -490,29 +505,76 @@ impl<'a> ListedShaders<'a> {
         Self(entries)
     }
 
+    /// Every shader container the recorded list names, in no particular order, for a pass that
+    /// translates them ahead of the pipelines that would otherwise translate them one at a time.
+    pub(crate) fn containers(&self) -> impl Iterator<Item = &'a [u8]> + '_ {
+        self.0.values().map(|(_, container, _)| *container)
+    }
+
     pub(crate) fn resolve(&mut self, stage: &'static str, short: &str) -> Option<Arc<Shader>> {
         let (full, bytes, held) = self.0.get_mut(short)?;
         Some(held.get_or_insert_with(|| super::shader_hashed(stage, bytes, *full)).clone())
     }
 }
 
+/// Every stored container of `bytes` ([`container_bytes`]) by its short
+/// hash, as `Shader` has it (the offline precompiler's index).
+pub(crate) fn each_container<'a>(bytes: &'a [u8], mut visit: impl FnMut(String, &'a [u8])) {
+    visit_shaders(bytes, |full, container| visit(full.to_hex()[..16].to_owned(), container));
+}
+
 /// The keys of the pipelines a draw of some run asked a quad mask variant
 /// of.
 pub(crate) fn quads() -> HashSet<String> {
-    super::blobs::dir().map_or_else(HashSet::new, |dir| read_key_file(dir, QUADS_FILE))
+    super::blobs::dir().map_or_else(HashSet::new, |dir| read_quads(dir))
 }
 
-/// The keys of the graphics pipelines draws of earlier runs asked for.
-pub(crate) fn drawn() -> HashSet<String> {
-    super::blobs::dir().map_or_else(HashSet::new, |dir| read_key_file(dir, DRAWN_FILE))
+fn read_quads(dir: &Path) -> HashSet<String> {
+    read_lines(&dir.join(QUADS_FILE)).into_iter().collect()
 }
 
-fn read_key_file(dir: &Path, file: &str) -> HashSet<String> {
-    let listed = std::fs::read_to_string(dir.join(file)).unwrap_or_default();
-    listed.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect()
+/// The keys of the pipelines a draw of some run asked for, first asked
+/// first, each once.
+pub(crate) fn drawn() -> Vec<String> {
+    let Some(dir) = super::blobs::dir() else { return Vec::new() };
+    let mut seen = HashSet::new();
+    read_lines(&dir.join(DRAWN_FILE)).into_iter().filter(|k| seen.insert(k.clone())).collect()
+}
+
+/// The whole lines of a key file (a key is 32 hex digits; a line a kill cut
+/// short is not one).
+fn read_lines(path: &Path) -> Vec<String> {
+    let listed = std::fs::read_to_string(path).unwrap_or_default();
+    listed
+        .lines()
+        .filter(|l| l.len() == 32 && l.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Appends `keys` to the key file at `path`, a line each.
+fn append_lines(path: &Path, keys: &[String]) -> io::Result<()> {
+    let mut file = OpenOptions::new().create(true).read(true).append(true).open(path)?;
+    let mut batch = String::new();
+    // Check the file on every append. A failed write since Disk::read
+    // may have left the last key without its newline.
+    if file.metadata()?.len() != 0 {
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0];
+        file.read_exact(&mut last)?;
+        if last != [b'\n'] {
+            batch.push('\n');
+        }
+    }
+    for key in keys {
+        batch.push_str(key);
+        batch.push('\n');
+    }
+    file.write_all(batch.as_bytes())
 }
 
 /// One creation read back from the file.
+#[derive(Clone)]
 pub(crate) struct Listed {
     /// Stage and container hash, as `Shader` has them.
     pub(crate) shaders: Vec<(&'static str, String)>,
@@ -552,6 +614,46 @@ impl Listed {
             }
         }
         Some(graphics)
+    }
+
+    /// A stream creation of `shaders` with no subobjects (the default
+    /// graphics state).
+    #[cfg(test)]
+    pub(crate) fn graphics_for_test(shaders: &[(&'static str, &str)]) -> Listed {
+        Listed { shaders: shaders.iter().map(|&(s, h)| (s, h.to_owned())).collect(), state: Some(Vec::new()) }
+    }
+
+    /// A plain compute creation of the container with short hash `hash`
+    /// (the title's `CreateComputePipelineState`: no stream).
+    pub(crate) fn compute(hash: &str) -> Listed {
+        Listed { shaders: vec![("compute", hash.to_owned())], state: None }
+    }
+
+    /// This creation with the shader at `slot` replaced by the container
+    /// with short hash `hash`, at the same stage.
+    pub(crate) fn with_shader(&self, slot: usize, hash: &str) -> Listed {
+        let mut out = self.clone();
+        if let Some(s) = out.shaders.get_mut(slot) {
+            s.1 = hash.to_owned();
+        }
+        out
+    }
+
+    /// The record's body as [`Record::body`] writes it and [`listed`] reads it.
+    fn body(&self) -> Vec<u8> {
+        let mut body = vec![self.shaders.len() as u8];
+        for (stage, hash) in &self.shaders {
+            let stage = STAGES.iter().position(|n| n == stage).unwrap_or(0) as u8;
+            body.push(stage);
+            body.extend_from_slice(&u64::from_str_radix(hash, 16).unwrap_or(0).to_le_bytes());
+        }
+        body.push(u8::from(self.state.is_some()));
+        for (kind, data) in self.state.iter().flatten() {
+            body.extend_from_slice(&kind.to_le_bytes());
+            body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            body.extend_from_slice(data);
+        }
+        body
     }
 
     /// The key the title pipeline has across runs (`make::key_of`).
@@ -632,12 +734,12 @@ fn listed(body: &[u8]) -> Option<Listed> {
     Some(Listed { shaders, state })
 }
 
-/// The records of a file's bytes, and the length up to the last whole one
-/// (0 for a file of another tag, or none).
-fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
-    let mut records = Vec::new();
+/// Visits each valid recipe in file order, returning the append boundary.
+/// Process one at a time so the decoded graphics state of every earlier
+/// recipe does not accumulate while the pending pipelines are made.
+fn visit_listed(bytes: &[u8], mut visit: impl FnMut(Listed)) -> u64 {
     if !bytes.starts_with(TAG) {
-        return (records, 0);
+        return 0;
     }
     let mut at = Reader(&bytes[TAG.len()..]);
     let mut whole = TAG.len();
@@ -645,16 +747,31 @@ fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
         listed(body).map(|l| (len, l))
     }) {
         whole += 4 + record.0 as usize;
-        records.push(record.1);
+        visit(record.1);
     }
-    (records, whole as u64)
+    whole as u64
 }
 
-/// Every creation the file holds; empty with no cache
-/// folder or no file.
+#[cfg(test)]
+fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
+    let mut records = Vec::new();
+    let whole = visit_listed(bytes, |record| records.push(record));
+    (records, whole)
+}
+
+/// Every creation the file holds; empty with no cache folder or no file
+/// (the offline precompiler's whole list; the start visits one at a time).
 pub(crate) fn list() -> Vec<Listed> {
-    let Some(dir) = super::blobs::dir() else { return Vec::new() };
-    parse(&std::fs::read(dir.join(FILE)).unwrap_or_default()).0
+    let mut records = Vec::new();
+    visit_list(|record| records.push(record));
+    records
+}
+
+/// Visits every saved creation, or nothing without a catalog file.
+pub(crate) fn visit_list(visit: impl FnMut(Listed)) {
+    if let Some(bytes) = super::blobs::dir().and_then(|dir| std::fs::read(dir.join(FILE)).ok()) {
+        visit_listed(&bytes, visit);
+    }
 }
 
 #[cfg(test)]
@@ -668,6 +785,65 @@ mod retry_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visiting_recipes_stops_at_the_start_of_a_bad_record() {
+        let recipe = [0, 0];
+        let mut file = TAG.to_vec();
+        file.extend_from_slice(&2u32.to_le_bytes());
+        file.extend_from_slice(&recipe);
+        let whole = file.len() as u64;
+        for body in [&[1, 255][..], &recipe] {
+            file.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            file.extend_from_slice(body);
+        }
+        let mut visited = 0;
+        assert_eq!(visit_listed(&file, |_| visited += 1), whole);
+        assert_eq!(visited, 1);
+        assert_eq!(visit_listed(b"wrong tag", |_| panic!("unexpected recipe")), 0);
+    }
+
+    #[test]
+    #[ignore = "offline timing: LARP_LIST_BENCH_DIR is a private, populated pipeline cache"]
+    fn compare_catalog_peak() {
+        let Some(dir) = std::env::var_os("LARP_LIST_BENCH_DIR").map(std::path::PathBuf::from) else { return };
+        let bytes = std::fs::read(dir.join(FILE)).unwrap();
+        let capacity = |record: &Listed| {
+            record.shaders.capacity() * std::mem::size_of::<(&str, String)>()
+                + record.shaders.iter().map(|(_, hash)| hash.capacity()).sum::<usize>()
+                + record.state.as_ref().map_or(0, |state| {
+                    state.capacity() * std::mem::size_of::<(u32, Vec<u8>)>()
+                        + state.iter().map(|(_, data)| data.capacity()).sum::<usize>()
+                })
+        };
+        let mut expected = None;
+        for visit in [false, true, true, false] {
+            let start = std::time::Instant::now();
+            let mut count = 0;
+            let mut hash = blake3::Hasher::new();
+            let mut largest = 0;
+            let mut total = 0;
+            let mut consume = |record: &Listed| {
+                count += 1;
+                hash.update(record.key().as_bytes());
+                let bytes = capacity(record);
+                total += bytes;
+                largest = largest.max(bytes);
+            };
+            let (whole, slots) = if visit {
+                (visit_listed(&bytes, |record| consume(&record)), 1)
+            } else {
+                let (records, whole) = parse(&bytes);
+                records.iter().for_each(consume);
+                (whole, records.capacity())
+            };
+            let peak = slots * std::mem::size_of::<Listed>() + if visit { largest } else { total };
+            assert!(count > 0);
+            let result = (count, whole, hash.finalize());
+            assert_eq!(*expected.get_or_insert(result), result);
+            println!("catalog visit={visit}: {count} recipes, {peak} recipe bytes live, {} ms", start.elapsed().as_millis());
+        }
+    }
 
     #[test]
     fn listed_shaders_share_live_creations_and_ignore_a_torn_last_record() {
@@ -688,39 +864,44 @@ mod tests {
     }
 
     #[test]
-    fn drawn_pipeline_keys_save_deduplicate_and_reload() {
-        let dir = std::env::temp_dir().join(format!(
-            "larp-drawn-keys-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let noted = Mutex::new(Some(Noted {
-            drawn: HashSet::from(["aaa".to_owned(), "bbb".to_owned()]),
-            fresh_drawn: vec!["aaa".to_owned(), "bbb".to_owned()],
-            ..Noted::default()
-        }));
+    fn drawn_keys_are_appended_once_across_saves_and_runs() {
+        let scratch = registration_tests::TestDir::new();
+        let dir = scratch.0.as_path();
+        let a = "0123456789abcdef0123456789abcdef".to_owned();
+        let b = "fedcba9876543210fedcba9876543210".to_owned();
+        let noted = Mutex::new(Some(Noted::default()));
         let mut disk = None;
-        assert!(matches!(save_to(&dir, &mut disk, &noted, append_shaders), Some(Ok((0, 0)))));
-        assert_eq!(
-            read_key_file(&dir, DRAWN_FILE),
-            HashSet::from(["aaa".to_owned(), "bbb".to_owned()])
-        );
-        // Re-noting an existing key and a new key appends only the new key on disk.
-        {
-            let mut guard = noted.lock().unwrap();
-            let n = guard.as_mut().unwrap();
-            n.fresh_drawn.push("aaa".to_owned());
-            n.fresh_drawn.push("ccc".to_owned());
+        for key in [&a, &b, &a] {
+            let mut n = noted.lock().unwrap();
+            let n = n.as_mut().unwrap();
+            if n.drawn.insert(key.clone()) {
+                n.fresh_drawn.push(key.clone());
+            }
         }
-        assert!(matches!(save_to(&dir, &mut disk, &noted, append_shaders), Some(Ok((0, 0)))));
-        let raw = std::fs::read_to_string(dir.join(DRAWN_FILE)).unwrap();
-        let lines: Vec<&str> = raw.lines().collect();
-        assert_eq!(lines, vec!["aaa", "bbb", "ccc"]);
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(save_to(dir, &mut disk, &noted, append_shaders).unwrap().unwrap(), (0, 0));
+        assert_eq!(read_lines(&dir.join(DRAWN_FILE)), vec![a.clone(), b.clone()]);
+        // The next run: the same key again, and a cut-short line on disk.
+        std::fs::OpenOptions::new().append(true).open(dir.join(DRAWN_FILE)).unwrap().write_all(b"abc").unwrap();
+        let noted = Mutex::new(Some(Noted::default()));
+        noted.lock().unwrap().as_mut().unwrap().fresh_drawn.push(b.clone());
+        let mut disk = None;
+        assert!(save_to(dir, &mut disk, &noted, append_shaders).is_some());
+        assert_eq!(read_lines(&dir.join(DRAWN_FILE)), vec![a, b]);
+    }
+
+    #[test]
+    fn containers_names_every_shader_the_list_holds_once() {
+        let mut file = SHADERS_TAG.to_vec();
+        for data in [&b"first listed shader"[..], &b"second listed shader"[..], &b"first listed shader"[..]] {
+            file.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            file.extend_from_slice(data);
+        }
+        let stored = ListedShaders::new(&file);
+        let mut seen: Vec<&[u8]> = stored.containers().collect();
+        seen.sort();
+        let mut want = vec![&b"first listed shader"[..], &b"second listed shader"[..]];
+        want.sort();
+        assert_eq!(seen, want);
     }
 
     #[test]

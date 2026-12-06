@@ -122,6 +122,7 @@ void comp_main()
     uint _100 = _78 + WaveGetLaneIndex();
     uint _101 = _100 & 63u;
     uint _106 = 1024u + ((_100 >> 6u) << 1u);
+    bool exited = false;
     uint _11312;
     uint _11313;
     uint _11314;
@@ -963,8 +964,8 @@ void comp_main()
                             if ((0.0f <= rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                             {
                                 RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
-                                RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq1;
-                                rq1.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 218u, rq_ray);
+                                RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq1;
+                                rq1.TraceRayInline(scene0, (RAY_FLAG_CULL_BACK_FACING_TRIANGLES) | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 218u, rq_ray);
                                 uint rq1_passes = 0u;
                                 while (rq1.Proceed())
                                 {
@@ -1869,8 +1870,8 @@ void comp_main()
                         if ((0.0f <= rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                         {
                             RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
-                            RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> rq2;
-                            rq2.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE, 255u, rq_ray);
+                            RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq2;
+                            rq2.TraceRayInline(scene1, (RAY_FLAG_FORCE_NON_OPAQUE) | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, rq_ray);
                             uint rq2_passes = 0u;
                             while (rq2.Proceed())
                             {
@@ -2264,8 +2265,8 @@ void comp_main()
                             if ((0.0f <= rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                             {
                                 RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
-                                RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> rq3;
-                                rq3.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE, 255u, rq_ray);
+                                RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq3;
+                                rq3.TraceRayInline(scene1, (RAY_FLAG_FORCE_NON_OPAQUE) | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, rq_ray);
                                 uint rq3_passes = 0u;
                                 while (rq3.Proceed())
                                 {
@@ -3318,27 +3319,34 @@ void comp_main()
         }
         if (_11923)
         {
-            return;
+            exited = true;
+            _11312 = 65535u;
+            _11313 = 0u;
+            _11314 = 0u;
+            _11315 = 0u;
         }
-        _11312 = _11948;
-        _11313 = _11953;
-        _11314 = _11958;
-        _11315 = _11963;
+        else
+        {
+            _11312 = _11948;
+            _11313 = _11953;
+            _11314 = _11958;
+            _11315 = _11963;
+        }
     }
-    bool _11316 = 65535u != _11312;
+    bool _11316 = (!exited) && (65535u != _11312);
     if (_11316)
     {
         heap_RWBuffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_87 + 256u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[min((_11316 ? ((_65 << 7u) + _81) : _81), 134217727u)] = float4(asfloat(_11312), asfloat(_11316 ? _11312 : _11313), asfloat(_11316 ? _11312 : _11314), asfloat(_11316 ? _11312 : _11315));
     }
     uint _11344 = _106 + (_101 >> 5u);
-    _50[_11344] = WaveActiveBallot(true).x;
+    _50[_11344] = WaveActiveBallot(!exited).x;
     GroupMemoryBarrierWithGroupSync();
     uint _11346 = _106 + 1u;
     GroupMemoryBarrierWithGroupSync();
     uint _11353 = min((((_87 + 192u) >> 5u) << 2u), 2147483584u);
     uint _11357;
     uint _11354 = 0u;
-    uint _11356 = 1u;
+    uint _11356 = exited ? 0u : 1u;
     bool _11358;
     for (;;)
     {

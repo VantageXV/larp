@@ -500,9 +500,59 @@ impl View {
 /// are sampler states), and the shapes of placed views (their descriptions
 /// without the address: as many as the title has kinds of textures and
 /// sizes of buffers, however often it moves them).
+/// The views' table in pages of [`PAGE_ENTRIES`] that never move: a push
+/// never copies the table (a `Vec` doubling at 0.5, 1, 2, 4 million entries
+/// held the views' lock 33, 64, 128, 249 ms, every title thread making a
+/// view waiting behind it: the boat's 100-340 ms hitches).
+struct Paged {
+    pages: Vec<Vec<(View, u32)>>,
+    len: usize,
+}
+
+const PAGE_ENTRIES: usize = 1 << 16;
+
+impl Paged {
+    const fn new() -> Paged {
+        Paged { pages: Vec::new(), len: 0 }
+    }
+    fn len(&self) -> usize {
+        self.len
+    }
+    fn capacity(&self) -> usize {
+        self.pages.len() * PAGE_ENTRIES
+    }
+    fn push(&mut self, entry: (View, u32)) {
+        if self.len == self.capacity() {
+            self.pages.push(Vec::with_capacity(PAGE_ENTRIES));
+        }
+        self.pages[self.len / PAGE_ENTRIES].push(entry);
+        self.len += 1;
+    }
+    fn get(&self, i: usize) -> Option<&(View, u32)> {
+        self.pages.get(i / PAGE_ENTRIES)?.get(i % PAGE_ENTRIES)
+    }
+    #[cfg(feature = "diagnostics")]
+    fn iter(&self) -> impl Iterator<Item = &(View, u32)> {
+        self.pages.iter().flatten()
+    }
+}
+
+impl std::ops::Index<usize> for Paged {
+    type Output = (View, u32);
+    fn index(&self, i: usize) -> &(View, u32) {
+        &self.pages[i / PAGE_ENTRIES][i % PAGE_ENTRIES]
+    }
+}
+
+impl std::ops::IndexMut<usize> for Paged {
+    fn index_mut(&mut self, i: usize) -> &mut (View, u32) {
+        &mut self.pages[i / PAGE_ENTRIES][i % PAGE_ENTRIES]
+    }
+}
+
 struct Views {
     /// Each entry's view and generation.
-    list: Vec<(View, u32)>,
+    list: Paged,
     index: std::collections::BTreeMap<View, u32>,
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
@@ -517,7 +567,7 @@ struct Views {
 }
 
 static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
-    list: Vec::new(),
+    list: Paged::new(),
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
@@ -603,6 +653,10 @@ fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
 
 /// Places of a thread's [`SHAPE_NUMBERS`].
 const SHAPE_NUMBERS_KEPT: usize = 1 << 9;
+/// A refused shape cannot become numberable later: shape storage and its
+/// dictionaries are append-only.
+const SHAPE_REFUSED: u32 = u32::MAX;
+const _: () = assert!(SHAPES < SHAPE_REFUSED as usize);
 
 /// Shapes numbered, by where the number was had: the thread's own list,
 /// [`SHAPE_INDEX`], under [`VIEWS`]' lock (diagnostics builds).
@@ -627,6 +681,31 @@ thread_local! {
     static SHAPE_NUMBERS: std::cell::RefCell<Vec<Option<(Shape, u32)>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// A cached shape number, or a cached refusal when the bounded shape table
+/// cannot represent the shape. `None` means this thread has not cached it.
+fn cached_shape_number(
+    kept: &[Option<(Shape, u32)>],
+    at: usize,
+    shape: &Shape,
+) -> Option<Option<u32>> {
+    match kept.get(at) {
+        Some(Some((stored, number))) if *stored == *shape => {
+            Some((*number != SHAPE_REFUSED).then_some(*number))
+        }
+        _ => None,
+    }
+}
+
+/// Remember a positive or negative shape-number lookup in the thread-local cache.
+fn remember_shape_number(shape: Shape, at: usize, number: u32) {
+    SHAPE_NUMBERS.with_borrow_mut(|kept| {
+        if kept.is_empty() {
+            kept.resize(SHAPE_NUMBERS_KEPT, None);
+        }
+        kept[at] = Some((shape, number));
+    });
+}
+
 /// The number of `shape` ([`Views::shape`]): from the thread's own list
 /// where it is there, else from [`SHAPE_INDEX`], and under [`VIEWS`]' lock
 /// only for a shape that has none yet.
@@ -635,14 +714,14 @@ fn shape_number(shape: Shape) -> Option<u32> {
     let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let h = shape_hash(&shape);
     let at = h as usize % SHAPE_NUMBERS_KEPT;
-    let known = SHAPE_NUMBERS.with_borrow(|kept| match kept.get(at) {
-        Some(Some((s, n))) if *s == shape => Some(*n),
-        _ => None,
-    });
-    if known.is_some() {
-        #[cfg(feature = "diagnostics")]
-        had(0);
-        return known;
+    match SHAPE_NUMBERS.with_borrow(|kept| cached_shape_number(kept, at, &shape)) {
+        Some(Some(number)) => {
+            #[cfg(feature = "diagnostics")]
+            had(0);
+            return Some(number);
+        }
+        Some(None) => return None,
+        None => {}
     }
     let n = match shape_indexed(&shape, h) {
         Ok(n) => {
@@ -653,15 +732,20 @@ fn shape_number(shape: Shape) -> Option<u32> {
         Err(_) => {
             #[cfg(feature = "diagnostics")]
             had(2);
-            VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
+            match VIEWS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .shape(shape, h)
+            {
+                Some(n) => n,
+                None => {
+                    remember_shape_number(shape, at, SHAPE_REFUSED);
+                    return None;
+                }
+            }
         }
     };
-    SHAPE_NUMBERS.with_borrow_mut(|kept| {
-        if kept.is_empty() {
-            kept.resize(SHAPE_NUMBERS_KEPT, None);
-        }
-        kept[at] = Some((shape, n));
-    });
+    remember_shape_number(shape, at, n);
     Some(n)
 }
 
@@ -710,57 +794,74 @@ fn constant_of(i: u32, generation: u32) -> View {
     View::Constant(payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
 }
 
-/// Zeroes struct padding and unused union tail words in a placed view
-/// description so uninitialized stack bytes from the title do not create
-/// distinct [`Shape`] entries for identical views.
-fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
-    let mut out = [0u32; 16];
-    let used = if unordered {
-        match desc[1] {
-            1 => 9,  // Buffer (words 0..9; word 9 is tail padding)
-            2 => 3,  // Texture1D
-            3 => 5,  // Texture1DArray
-            4 => 4,  // Texture2D
-            5 => 6,  // Texture2DArray
-            8 => 5,  // Texture3D
-            _ => 10, // Unknown dimension: keep all 10 view words
-        }
-    } else {
-        match desc[1] {
-            1 => 9,  // Buffer (word 3 padding, words 4..9 fields, word 9 tail padding)
-            2 => 7,  // Texture1D
-            3 => 9,  // Texture1DArray
-            4 => 8,  // Texture2D
-            5 => 10, // Texture2DArray
-            6 => 4,  // Texture2DMS
-            7 => 6,  // Texture2DMSArray
-            8 => 7,  // Texture3D
-            9 => 7,  // TextureCube
-            10 => 9, // TextureCubeArray
-            11 => 6, // RaytracingAccelerationStructure
-            _ => 10, // Unknown dimension: keep all 10 view words
-        }
-    };
-    out[..used].copy_from_slice(&desc[..used]);
-    if !unordered {
-        // Alignment padding between Shader4ComponentMapping (offset 8) and the 8-byte-aligned union (offset 16).
-        out[3] = 0;
+/// A placed view as the title gives it carries bytes no view reads: the
+/// padding of the resource description (words 1 and 13), of a shader
+/// resource view's description (word 3, the alignment gap before a union
+/// that holds a `u64`), and the union's words past the member of the
+/// view's dimension. The title leaves them as its stack held them, so
+/// nearly every view of placed memory was a shape of its own. On the water
+/// the 4,194,304 shapes the records can name fill in about 20 minutes, and
+/// the table then holds 5.6 million entries that nothing lets go (3.3 GB).
+/// The frame time doubles: the slowdown and the stuttering sound after long
+/// play. Those bytes are cleared.
+///
+/// Folding a buffer's byte offset into the shape is not done. It made
+/// characters wear another outfit for single frames.
+/// `LARP_PLACED_NORMAL=0` keeps the bytes as the title gave them.
+pub(crate) fn normal_placed(unordered: bool, mut resource: [u32; 14], mut desc: [u32; 16]) -> ([u32; 14], [u32; 16]) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("LARP_PLACED_NORMAL").is_none_or(|v| v != "0")) {
+        return (resource, desc);
     }
-    out[10] = desc[10];
-    out[11] = desc[11];
-    // Words 12..16 are console-only trailing fields never read by the host layer.
-    out
+    resource[1] = 0;
+    resource[13] = 0;
+    // The union's first word, and how many words that dimension's member
+    // uses (an unknown dimension keeps all of them).
+    let (start, used) = if unordered {
+        (2, match desc[1] {
+            1 => 7,
+            2 => 1,
+            3 => 3,
+            4 => 2,
+            5 => 4,
+            6 => 1,
+            7 => 2,
+            8 => 3,
+            _ => 8,
+        })
+    } else {
+        desc[3] = 0;
+        (4, match desc[1] {
+            1 => 5,
+            2 => 3,
+            3 => 5,
+            4 => 4,
+            5 => 6,
+            6 => 1,
+            7 => 2,
+            8 => 3,
+            9 => 3,
+            10 => 5,
+            11 => 2,
+            _ => 6,
+        })
+    };
+    for w in &mut desc[(start + used).min(10)..10] {
+        *w = 0;
+    }
+    // Words 12..16: the console's trailing fields, which no host view reads
+    // (upstream a3e55315a clears them too).
+    desc[12..].fill(0);
+    (resource, desc)
 }
 
 /// A placed view's shape and its address.
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
-    let resource = crate::resource::placed_desc_key(resource);
-    let desc = normalize_placed_desc(unordered, desc);
     let mut rest = [0u32; 14];
     rest[..10].copy_from_slice(&desc[..10]);
     rest[10..].copy_from_slice(&desc[12..]);
     (
-        (unordered, resource, rest),
+        (unordered, *resource, rest),
         u64::from(desc[10]) | u64::from(desc[11]) << 32,
     )
 }
@@ -836,7 +937,45 @@ impl Views {
     /// The record words of `view` as a table entry: its entry (a new or a
     /// freed one if the view is not there yet) and that entry's generation.
     fn entry(&mut self, view: View) -> [u32; 2] {
-        self.entry_kept(view, ownerless_cap())
+        let began = std::time::Instant::now();
+        let before = self.list.len();
+        let words = self.entry_kept(view, ownerless_cap());
+        let ms = began.elapsed().as_secs_f64() * 1e3;
+        // What the table grows by, at each power of two from 2^16: the
+        // kinds of the last 4096 entries, and the last one.
+        let n = self.list.len();
+        if n != before && n >= 1 << 16 && n.is_power_of_two() {
+            let mut kinds = [0u32; 6];
+            for i in n.saturating_sub(4096)..n {
+                let k = match &self.list[i].0 {
+                    View::Constant(..) => 0,
+                    View::Shader(..) => 1,
+                    View::Unordered(..) => 2,
+                    View::Sampler(..) => 3,
+                    View::Placed(..) => 4,
+                    #[allow(unreachable_patterns)]
+                    _ => 5,
+                };
+                kinds[k] += 1;
+            }
+            tracing::warn!(
+                "descriptor views: {n} entries, free {}; the last 4096 by kind (constant, shader, unordered, sampler, \
+                 placed, other) {kinds:?}; the last {:?}",
+                self.free.len(),
+                self.list[n - 1].0
+            );
+        }
+        if ms > 20.0 {
+            tracing::warn!(
+                "descriptor views: an entry took {ms:.1} ms under the views' lock (entries {}, capacity {}, free {}, \
+                 resources {})",
+                self.list.len(),
+                self.list.capacity(),
+                self.free.len(),
+                self.by_resource.len()
+            );
+        }
+        words
     }
 
     /// [`entry`](Self::entry), keeping at most `cap` entries of views
@@ -945,7 +1084,7 @@ pub(crate) fn views_kept() -> [u64; 8] {
     let each = size_of::<(View, u32)>() as u64;
     let shape = size_of::<Shape>() as u64;
     let (mut constants, mut placed) = (0, 0);
-    for (view, _) in &views.list {
+    for (view, _) in views.list.iter() {
         match view {
             View::Constant(..) => constants += 1,
             View::Placed(..) => placed += 1,
@@ -1497,6 +1636,41 @@ pub(crate) fn staged_record(handle: u64) -> Option<Record> {
     (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
 }
 
+/// Decodes a [`Record`] directly from 32 already-loaded slot bytes (`[u64; 4]`),
+/// avoiding redundant reads of the descriptor slot in hot loops.
+#[inline]
+pub(crate) fn staged_record_from_raw(raw: [u64; 4]) -> Option<Record> {
+    let tag = raw[0] as u32;
+    let i = (raw[0] >> 32) as u32;
+    let generation = raw[1] as u32;
+    if tag != VIEW_TAG || generation >> KIND_SHIFT == CONSTANT {
+        return None;
+    }
+    Some(Record {
+        i,
+        generation,
+        carried: [
+            (raw[1] >> 32) as u32,
+            raw[2] as u32,
+            (raw[2] >> 32) as u32,
+            raw[3] as u32,
+            (raw[3] >> 32) as u32,
+        ],
+    })
+}
+
+/// Decodes a [`View`] directly from 32 already-loaded slot bytes (`[u64; 4]`).
+#[inline]
+pub(crate) fn view_from_raw(raw: [u64; 4]) -> Option<View> {
+    let tag = raw[0] as u32;
+    if tag != VIEW_TAG {
+        return None;
+    }
+    let i = (raw[0] >> 32) as u32;
+    let generation = raw[1] as u32;
+    view_at(i, generation)
+}
+
 /// A description of `N` words, if the title passes one.
 fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
     // SAFETY: the title passes a description or null.
@@ -1547,14 +1721,13 @@ pub(crate) extern "system" fn create_placed_srv(
 ) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
-        let resource = crate::resource::placed_desc_key(&resource);
-        let desc = normalize_placed_desc(false, &desc);
         // A mip handle where the address was: the view of the handle's
         // texture (`crate::mips`; the title's view writers call it directly).
         if crate::mips::is_handle(u64::from(desc[10]) | u64::from(desc[11]) << 32) {
             crate::mips::view_of(&resource, &desc, handle, true);
             return;
         }
+        let (resource, desc) = normal_placed(false, resource, desc);
         let view = View::Placed(false, resource, desc);
         // A texture of `crate::texevents`: its levels go up now, and the
         // slot is made after their copy, at the next submission.
@@ -1637,8 +1810,7 @@ pub(crate) extern "system" fn create_placed_uav(
 ) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
-        let resource = crate::resource::placed_desc_key(&resource);
-        let desc = normalize_placed_desc(true, &desc);
+        let (resource, desc) = normal_placed(true, resource, desc);
         placed_record(handle, View::Placed(true, resource, desc));
     }
 }
@@ -1861,11 +2033,46 @@ static FUNCTIONS: Table<24> = {
 };
 
 #[cfg(test)]
-mod tests {
-    use super::{normalize_placed_desc, shape_of};
+mod negative_shape_cache_tests {
+    use super::{SHAPE_NUMBERS_KEPT, SHAPE_REFUSED, Shape, cached_shape_number};
 
     #[test]
-    fn normalize_placed_desc_preserves_tex1d_array_srv_min_lod_clamp() {
+    fn negative_entries_are_distinct_from_misses_and_valid_numbers() {
+        let shape: Shape = (true, [0; 14], [0; 14]);
+        let mut kept = vec![None; SHAPE_NUMBERS_KEPT];
+        let at = 7;
+
+        assert_eq!(cached_shape_number(&kept, at, &shape), None);
+
+        kept[at] = Some((shape, SHAPE_REFUSED));
+        assert_eq!(cached_shape_number(&kept, at, &shape), Some(None));
+
+        let mut other = shape;
+        other.1[0] = 1;
+        assert_eq!(cached_shape_number(&kept, at, &other), None);
+
+        kept[at] = Some((shape, 42));
+        assert_eq!(cached_shape_number(&kept, at, &shape), Some(Some(42)));
+    }
+
+    #[test]
+    fn remembered_refusal_is_reused_on_this_thread() {
+        let shape: Shape = (true, [0; 14], [0; 14]);
+        let at = 7;
+
+        super::remember_shape_number(shape, at, SHAPE_REFUSED);
+        let known = super::SHAPE_NUMBERS
+            .with_borrow(|kept| cached_shape_number(kept, at, &shape));
+        assert_eq!(known, Some(None));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{normal_placed, shape_of};
+
+    #[test]
+    fn normal_placed_preserves_tex1d_array_srv_min_lod_clamp() {
         let mut a = [0xDEAD_BEEF; 16];
         a[0] = 28; // DXGI_FORMAT_R8G8B8A8_UNORM
         a[1] = 3; // D3D12_SRV_DIMENSION_TEXTURE1DARRAY
@@ -1881,7 +2088,7 @@ mod tests {
         a[11] = 0x0000_0001; // placed address hi
         // a[12..16] stay 0xDEAD_BEEF (console trailing fields, must be zeroed)
 
-        let norm_a = normalize_placed_desc(false, &a);
+        let norm_a = normal_placed(false, [0; 14], a).1;
         assert_eq!(norm_a[3], 0, "SRV alignment padding word 3 must be zeroed");
         assert_eq!(
             norm_a[8],
@@ -1897,8 +2104,8 @@ mod tests {
         b[8] = 3.0f32.to_bits();
         let resource = [0u32; 14];
         assert_ne!(
-            shape_of(false, &resource, &a).0,
-            shape_of(false, &resource, &b).0,
+            shape_of(false, &resource, &normal_placed(false, resource, a).1).0,
+            shape_of(false, &resource, &normal_placed(false, resource, b).1).0,
             "Texture1DArray SRVs with different ResourceMinLODClamp must produce distinct Shape keys"
         );
 
@@ -1907,8 +2114,8 @@ mod tests {
         a_dirty[9] = 0x8765_4321;
         a_dirty[12] = 0xAAAA_BBBB;
         assert_eq!(
-            shape_of(false, &resource, &a).0,
-            shape_of(false, &resource, &a_dirty).0,
+            shape_of(false, &resource, &normal_placed(false, resource, a).1).0,
+            shape_of(false, &resource, &normal_placed(false, resource, a_dirty).1).0,
             "identical Texture1DArray SRVs with different padding/tail garbage must produce the same Shape key"
         );
 
@@ -1921,7 +2128,7 @@ mod tests {
         uav[4] = 2; // ArraySize
         uav[10] = 0x3333_4444;
         uav[11] = 0x0000_0002;
-        let norm_uav = normalize_placed_desc(true, &uav);
+        let norm_uav = normal_placed(true, [0; 14], uav).1;
         assert_eq!(&norm_uav[..5], &uav[..5]);
         assert_eq!(&norm_uav[5..10], &[0; 5]);
         assert_eq!(norm_uav[10], uav[10]);

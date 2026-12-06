@@ -1257,6 +1257,7 @@ pub struct Hooks {
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub first_person: Option<FirstPerson>,
+    pub camera_fov: Option<CameraFov>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1961,6 +1962,11 @@ const HOOKS: &[Hooks] = &[Hooks {
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
     }),
+    camera_fov: Some(CameraFov {
+        // push r15, r14, rsi, rdi, rbx.
+        propagate: Function { rva: 0x87_4E80, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
+        fov_at: 0x50,
+    }),
 }];
 
 /// The title's first-person view, which no control of its reaches
@@ -1995,6 +2001,29 @@ pub struct FirstPerson {
     /// that holds the view mode, a u32 at `view_mode_at` in it.
     pub view_state: usize,
     pub view_mode_at: usize,
+}
+
+/// Where the title makes its game viewport from the rendered camera frame
+/// (`larp_hle::fov`), read in the retail image (2026-12-05).
+///
+/// `propagate(viewport, frame)` (title+0x874E80, RAGE's
+/// `CViewport::PropagateCameraFrame`; one caller, title+0x4A247E0, the
+/// viewport manager's update, which hands it the dominant rendered
+/// camera's frame) takes the frame's world matrix (+0x0..+0x40), its
+/// vertical field of view in degrees (+0x50), near (+0x54) and far (+0x58)
+/// planes and flags (+0xA4), and calls `grcViewport::Perspective`
+/// (title+0x51D15D0: fov +0x6D8, aspect +0x6DC, near +0x6D0, far +0x6D4)
+/// with them and the display aspect (title+0x8013340), directly or through
+/// the oblique variant (title+0x875AF0) when the frame asks for one; at
+/// its end it keeps the frame's field of view and planes at +0x880. Every
+/// other reader of the projection (the frustum, the render thread's
+/// copies of the viewport in `g_frame_viewports_q` that
+/// [`Viewports`] reads, the streaming viewport) takes it from there.
+#[derive(Debug, Clone, Copy)]
+pub struct CameraFov {
+    pub propagate: Function,
+    /// Offset in the frame of its vertical field of view (f32, degrees).
+    pub fov_at: usize,
 }
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.

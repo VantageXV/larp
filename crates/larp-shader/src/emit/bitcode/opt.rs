@@ -66,10 +66,17 @@ pub const FIXED: u32 = 64;
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
+/// Intra-block Wave32 dead / redundant `dx.op.barrier` elimination
+/// (`LARP_W32_BARRIER_OPT`): drops covered adjacent barriers, read-after-read
+/// TGSM-only `barrier(9)` between LDS loads, and dead trailing TGSM-only
+/// `barrier(9)` before `Term::Ret`.
+pub const BARRIERS: u32 = 128;
+/// Native SM 6.2 16-bit float (`half`) lowering where the host supports it.
+pub const NATIVE_F16: u32 = 1024;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
 /// Every pass.
-pub const ALL: u32 = MODULE | FIRST;
+pub const ALL: u32 = MODULE | FIRST | NATIVE_F16;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -79,6 +86,8 @@ pub(crate) struct Usage {
     pub wave_ops: bool,
     /// A 64-bit integer, as a result or an operand.
     pub int64: bool,
+    /// Native SM 6.2 16-bit integer or half-float values (`half` or `i16`).
+    pub native_16bit: bool,
     /// A typed load of several components from a UAV.
     pub typed_uav_loads: bool,
     /// A handle from the view heap.
@@ -157,6 +166,28 @@ fn signed(bits: u32, x: u64) -> i64 {
     }
 }
 
+/// Decodes IEEE-754 binary16 bits into `f32` (preserving Inf/NaN classification).
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = u32::from((bits >> 10) & 0x1F);
+    let mant = u32::from(bits & 0x03FF);
+    let out = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let shift = mant.leading_zeros() - 21;
+            let e = 127 - 14 - shift;
+            let m = (mant << (shift + 13)) & 0x7F_FFFF;
+            sign | (e << 23) | m
+        }
+    } else if exp == 0x1F {
+        sign | 0x7F80_0000 | (mant << 13) | u32::from(mant != 0)
+    } else {
+        sign | ((exp + 112) << 23) | (mant << 13)
+    };
+    f32::from_bits(out)
+}
+
 /// What `v` stands for after the replacements so far.
 fn resolve(repl: &[Option<V>], mut v: V) -> V {
     while let V::Inst(i) = v {
@@ -226,10 +257,131 @@ pub(super) fn effect(f: &Func) -> Effect {
     }
 }
 
+/// Root address space of a pointer operand traced through `Op::Gep` chains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PtrRoot {
+    /// Initialized constant table global (immutable).
+    ConstGlobal,
+    /// Thread-group shared memory global (`space == 3`, LDS/TGSM).
+    SharedGlobal,
+    /// Any other pointer (conservative).
+    Unknown,
+}
+
+/// Intra-block `dx.op.barrier(mode)` state machine for [`BARRIERS`]:
+/// 1. Adjacent covered barrier: `B1(m1) -> [Effect::Pure*] -> B2(m2)` with
+///    `(m2 & m1) == m2` drops `B2`.
+/// 2. Read-after-read TGSM-only middle barrier:
+///    `B_anchor(m & 9 == 9) -> [>=1 LDS load] -> B_mid(9) -> [>=1 LDS load] -> B_end(m & 9 == 9) | Ret`
+///    (with only pure ops, proven read-only SRV loads, or lane ops in between) drops `B_mid`.
+/// 3. Dead trailing TGSM-only barrier before `Term::Ret`:
+///    `B_tail(mode)` with `(mode & 1) != 0 && (mode & !(1 | 8)) == 0` (explicitly
+///    excluding UAV/device fence bits `2 | 4` and fence-only `mode == 8`) followed
+///    only by pure ops / const-table loads / proven read-only SRV reads / non-LDS
+///    non-atomic sink stores and ending in `Term::Ret` drops `B_tail`.
+#[derive(Default)]
+struct BarrierState {
+    adj: Option<u64>,
+    rar: RarState,
+    dead_tail: Option<usize>,
+}
+
+#[derive(Default, Clone, Copy)]
+enum RarState {
+    #[default]
+    None,
+    AfterAnchor {
+        anchor_mode: u64,
+        saw_lds_load: bool,
+    },
+    AfterMid {
+        anchor_mode: u64,
+        mid_mode: u64,
+        mid_pos: usize,
+        saw_lds_load: bool,
+    },
+    TailBeforeRet {
+        mid_pos: usize,
+    },
+}
+
+impl BarrierState {
+    fn reset(&mut self) {
+        self.adj = None;
+        self.rar = RarState::None;
+        self.dead_tail = None;
+    }
+
+    fn is_group_tgsm_only(mode: u64) -> bool {
+        (mode & 1) != 0 && (mode & !(1 | 8)) == 0
+    }
+
+    fn on_load(&mut self, root: PtrRoot) {
+        self.adj = None;
+        match root {
+            PtrRoot::ConstGlobal => {}
+            PtrRoot::SharedGlobal => {
+                self.dead_tail = None;
+                match &mut self.rar {
+                    RarState::AfterAnchor { saw_lds_load, .. }
+                    | RarState::AfterMid { saw_lds_load, .. } => *saw_lds_load = true,
+                    RarState::TailBeforeRet { .. } | RarState::None => {}
+                }
+            }
+            PtrRoot::Unknown => self.reset(),
+        }
+    }
+
+    fn on_readonly_srv_read(&mut self) {
+        self.adj = None;
+        self.rar = match self.rar {
+            RarState::AfterAnchor { anchor_mode, saw_lds_load } => {
+                RarState::AfterAnchor { anchor_mode, saw_lds_load }
+            }
+            RarState::AfterMid { anchor_mode, mid_mode, mid_pos, saw_lds_load }
+                if mid_mode & (2 | 4) == 0 =>
+            {
+                RarState::AfterMid { anchor_mode, mid_mode, mid_pos, saw_lds_load }
+            }
+            RarState::TailBeforeRet { mid_pos } => RarState::TailBeforeRet { mid_pos },
+            _ => RarState::None,
+        };
+    }
+
+    fn on_lanes(&mut self) {
+        self.adj = None;
+        self.rar = match self.rar {
+            RarState::AfterAnchor { anchor_mode, saw_lds_load } => {
+                RarState::AfterAnchor { anchor_mode, saw_lds_load }
+            }
+            RarState::AfterMid { anchor_mode, mid_mode, mid_pos, saw_lds_load }
+                if Self::is_group_tgsm_only(mid_mode) =>
+            {
+                RarState::AfterMid { anchor_mode, mid_mode, mid_pos, saw_lds_load }
+            }
+            RarState::TailBeforeRet { mid_pos } => RarState::TailBeforeRet { mid_pos },
+            _ => RarState::None,
+        };
+    }
+
+    fn on_non_lds_sink_store(&mut self) {
+        self.adj = None;
+        self.rar = match self.rar {
+            RarState::AfterMid { mid_mode, mid_pos, saw_lds_load: true, .. }
+                if Self::is_group_tgsm_only(mid_mode) =>
+            {
+                RarState::TailBeforeRet { mid_pos }
+            }
+            RarState::TailBeforeRet { mid_pos } => RarState::TailBeforeRet { mid_pos },
+            _ => RarState::None,
+        };
+    }
+}
+
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | BARRIERS) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
@@ -402,7 +554,7 @@ impl Module {
     }
 
     /// An integer constant's width and value (the bits of that width).
-    fn int_k(&self, v: V) -> Option<(u32, u64)> {
+    pub(crate) fn int_k(&self, v: V) -> Option<(u32, u64)> {
         let V::Const(i) = v else { return None };
         let (ty, Const::Int(x)) = &self.consts[i as usize] else {
             return None;
@@ -474,12 +626,11 @@ impl Module {
                 let (V::Const(x), V::Const(y)) = (a, b) else {
                     return None;
                 };
-                let (Const::Float(x), Const::Float(y)) =
-                    (&self.consts[x as usize].1, &self.consts[y as usize].1)
-                else {
-                    return None;
+                let (x, y) = match (&self.consts[x as usize].1, &self.consts[y as usize].1) {
+                    (Const::Float(x), Const::Float(y)) => (f32::from_bits(*x), f32::from_bits(*y)),
+                    (Const::Half(x), Const::Half(y)) => (f16_to_f32(*x), f16_to_f32(*y)),
+                    _ => return None,
                 };
-                let (x, y) = (f32::from_bits(*x), f32::from_bits(*y));
                 let unordered = x.is_nan() || y.is_nan();
                 // Bits 0-2 of a predicate: equal, greater, less; bit 3:
                 // or unordered.
@@ -582,12 +733,19 @@ impl Module {
                         }
                         let V::Const(c) = x else { return None };
                         let to_float = matches!(self.types[ty.0 as usize], TypeDef::Float);
+                        let to_half = matches!(self.types[ty.0 as usize], TypeDef::Half);
                         match self.consts[c as usize].1 {
                             Const::Int(bits) if to_float && self.int_bits(from) == Some(32) => {
                                 Some(self.f32(bits as u32))
                             }
+                            Const::Int(bits) if to_half && self.int_bits(from) == Some(16) => {
+                                Some(self.f16(bits as u16))
+                            }
                             Const::Float(bits) if self.int_bits(ty) == Some(32) => {
                                 Some(self.int_const(ty, i64::from(bits as i32)))
+                            }
+                            Const::Half(bits) if self.int_bits(ty) == Some(16) => {
+                                Some(self.i16(bits))
                             }
                             _ => None,
                         }
@@ -614,12 +772,92 @@ impl Module {
                     _ => None,
                 }
             }
+            Op::Call(f, ref args) => {
+                let (is_bin, is_tert) = {
+                    let name = self.funcs[f as usize].name.as_str();
+                    (
+                        name == "dx.op.binary.i32" && args.len() == 3,
+                        name == "dx.op.tertiary.i32" && args.len() == 4,
+                    )
+                };
+                if is_bin {
+                    let (op_v, a, b) = (args[0], args[1], args[2]);
+                    let (_, op) = self.int_k(op_v)?;
+                    if !matches!(op, 37..=40) {
+                        return None;
+                    }
+                    if a == b {
+                        return Some(a);
+                    }
+                    let (ka, kb) = (
+                        self.int_k(a).map(|k| k.1 as u32),
+                        self.int_k(b).map(|k| k.1 as u32),
+                    );
+                    if let (Some(x), Some(y)) = (ka, kb) {
+                        let r = match op {
+                            37 => (x as i32).max(y as i32) as u32,
+                            38 => (x as i32).min(y as i32) as u32,
+                            39 => x.max(y),
+                            _ => x.min(y),
+                        };
+                        return Some(self.i32(r));
+                    }
+                    let (abs, dyn_v) = match (ka, kb) {
+                        (Some(k), None) => (k, b),
+                        (None, Some(k)) => (k, a),
+                        _ => return None,
+                    };
+                    let smin = i32::MIN as u32;
+                    let smax = i32::MAX as u32;
+                    match (op, abs) {
+                        (37, k) if k == smax => Some(self.i32(smax)),
+                        (37, k) if k == smin => Some(dyn_v),
+                        (38, k) if k == smin => Some(self.i32(smin)),
+                        (38, k) if k == smax => Some(dyn_v),
+                        (39, u32::MAX) => Some(self.i32(u32::MAX)),
+                        (39, 0) => Some(dyn_v),
+                        (40, 0) => Some(self.i32(0)),
+                        (40, u32::MAX) => Some(dyn_v),
+                        _ => None,
+                    }
+                } else if is_tert {
+                    let (op_v, w, off, val) = (args[0], args[1], args[2], args[3]);
+                    let (_, op) = self.int_k(op_v)?;
+                    if !matches!(op, 51 | 52) {
+                        return None;
+                    }
+                    let (kw, ko, kv) = (
+                        self.int_k(w).map(|k| k.1 as u32),
+                        self.int_k(off).map(|k| k.1 as u32),
+                        self.int_k(val).map(|k| k.1 as u32),
+                    );
+                    if kw == Some(0) {
+                        return Some(self.i32(0));
+                    }
+                    if let (Some(wk), Some(ok), Some(v)) = (kw, ko, kv)
+                        && ok < 32
+                        && wk <= 32 - ok
+                    {
+                        let r = if wk == 32 {
+                            v
+                        } else if op == 51 {
+                            (((v << (32 - wk - ok)) as i32) >> (32 - wk)) as u32
+                        } else {
+                            (v << (32 - wk - ok)) >> (32 - wk)
+                        };
+                        return Some(self.i32(r));
+                    }
+                    None
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     }
 
     /// What kind of instruction `i` is for merging.
-    fn class(&self, effects: &[Effect], i: u32) -> Effect {
+    pub(super) fn class(&self, effects: &[Effect], i: u32) -> Effect {
         match &self.insts[i as usize].op {
             Op::Bin(..)
             | Op::Cast(..)
@@ -723,14 +961,111 @@ impl Module {
             Op::Cmp(p, a, b) => Key::Cmp(*p, *a, *b),
             Op::Select(c, t, f) => Key::Select(*c, *t, *f),
             Op::Extract(a, n) => Key::Extract(*a, *n),
-            Op::Call(f, args) => Key::Call(*f, args.clone()),
+            Op::Call(f, args) => {
+                if self.funcs[*f as usize].name == "dx.op.binary.i32"
+                    && args.len() == 3
+                    && self.int_k(args[0]).is_some_and(|(_, op)| matches!(op, 37..=40))
+                    && args[2] < args[1]
+                {
+                    Key::Call(*f, vec![args[0], args[2], args[1]])
+                } else {
+                    Key::Call(*f, args.clone())
+                }
+            }
             Op::Gep(ty, p, idx) => Key::Gep(*ty, *p, idx.clone()),
             Op::Load(p) => Key::Load(*p),
             _ => return None,
         })
     }
 
-    /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
+    /// Traces a pointer operand through `Op::Gep` chains (bounded depth) to
+    /// identify its underlying global address space.
+    fn ptr_root(&self, mut ptr: V) -> PtrRoot {
+        for _ in 0..16 {
+            match ptr {
+                V::Inst(g) => match &self.insts[g as usize].op {
+                    Op::Gep(_, base, _) => ptr = *base,
+                    _ => return PtrRoot::Unknown,
+                },
+                V::Global(g) => {
+                    let global = &self.globals[g as usize];
+                    if global.init.is_some() {
+                        return PtrRoot::ConstGlobal;
+                    }
+                    if global.space == 3 {
+                        return PtrRoot::SharedGlobal;
+                    }
+                    return PtrRoot::Unknown;
+                }
+                _ => return PtrRoot::Unknown,
+            }
+        }
+        PtrRoot::Unknown
+    }
+
+    /// Constant `mode` argument of a `dx.op.barrier(80, mode)` call.
+    fn barrier_mode(&self, f: u32, args: &[V]) -> Option<u64> {
+        if self.funcs[f as usize].name != "dx.op.barrier" {
+            return None;
+        }
+        if args.first().and_then(|&op| self.int_k(op)).map(|k| k.1) != Some(80) {
+            return None;
+        }
+        args.get(1).and_then(|&m| self.int_k(m)).map(|k| k.1)
+    }
+
+    /// Whether a `dx.op.*` read call is proven to target a read-only SRV (never a UAV).
+    fn is_readonly_srv_read(&self, i: u32, f: u32, args: &[V], every_buf_ro: bool) -> bool {
+        if self.fixed_read(i, every_buf_ro) {
+            return true;
+        }
+        let name = self.funcs[f as usize].name.as_str();
+        let name = name.strip_prefix("dx.op.").unwrap_or(name);
+        let is_srv_op = name.starts_with("sample")
+            || name.starts_with("textureGather")
+            || name.starts_with("textureLoad")
+            || name.starts_with("bufferLoad")
+            || name.starts_with("rawBufferLoad");
+        if !is_srv_op {
+            return false;
+        }
+        // Check handle annotation: bit 0x1000 marks a UAV; absent means SRV.
+        let Some(&V::Inst(ann)) = args.get(1) else {
+            return false;
+        };
+        let Op::Call(af, aargs) = &self.insts[ann as usize].op else {
+            return false;
+        };
+        if self.funcs[*af as usize].name != "dx.op.annotateHandle" {
+            return false;
+        }
+        let Some(&V::Const(props)) = aargs.get(2) else {
+            return false;
+        };
+        let Const::Aggregate(fields) = &self.consts[props as usize].1 else {
+            return false;
+        };
+        match fields.first().map(|&idx| &self.consts[idx as usize].1) {
+            Some(Const::Int(kind)) => (*kind & 0x1000) == 0,
+            _ => false,
+        }
+    }
+
+    /// Whether a `dx.op.*` call is a non-atomic, non-LDS sink store (stage outputs or
+    /// buffer/texture stores) that does not read LDS and is unaffected by a TGSM-only barrier.
+    fn is_non_lds_sink_store(&self, f: u32) -> bool {
+        let name = self.funcs[f as usize].name.as_str();
+        let name = name.strip_prefix("dx.op.").unwrap_or(name);
+        name.starts_with("storeOutput")
+            || name.starts_with("storeVertexOutput")
+            || name.starts_with("storePrimitiveOutput")
+            || name == "emitIndices"
+            || name.starts_with("bufferStore")
+            || name.starts_with("rawBufferStore")
+            || name.starts_with("textureStore")
+    }
+
+    /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`], [`FIXED`] and [`BARRIERS`]: one walk over the
     /// dominator tree. Returns whether anything changed.
     fn merge(&mut self, passes: u32) -> bool {
         if self.blocks.is_empty() {
@@ -738,7 +1073,24 @@ impl Module {
         }
         let effects = self.effects();
         let tree = self.dominator_tree();
-        let fixed = (passes & FIXED != 0).then(|| !self.stores_to_buffers());
+        let no_buf_stores = if passes & (FIXED | BARRIERS) != 0 {
+            !self.stores_to_buffers()
+        } else {
+            false
+        };
+        let fixed = (passes & FIXED != 0).then_some(no_buf_stores);
+        // [`table_near`]: each instruction's place in the blocks' layout order.
+        let near = table_near();
+        let mut pos = vec![0u32; if near.is_some() { self.insts.len() } else { 0 }];
+        if near.is_some() {
+            let mut k = 0u32;
+            for &b in &tree.order {
+                for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                    pos[i as usize] = k;
+                    k += 1;
+                }
+            }
+        }
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
@@ -779,6 +1131,7 @@ impl Module {
         }
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
+        // (and for [`table_near`], what a deeper block's own one stood in for)
         let mut known: HashMap<Key, V> = HashMap::new();
         // The reads of the block being walked since its last store.
         let mut read: HashMap<Key, V> = HashMap::new();
@@ -786,15 +1139,18 @@ impl Module {
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
-            Leave(Vec<Key>, Learned),
+            Leave(Vec<(Key, Option<V>)>, Learned),
         }
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
             let b = match step {
                 Step::Enter(b) => b,
                 Step::Leave(keys, learned) => {
-                    for k in keys {
-                        known.remove(&k);
+                    for (k, was) in keys.into_iter().rev() {
+                        match was {
+                            Some(was) => known.insert(k, was),
+                            None => known.remove(&k),
+                        };
                     }
                     for v in learned.bits {
                         facts.bits.remove(&v);
@@ -854,6 +1210,8 @@ impl Module {
             }
             let body = std::mem::take(&mut self.blocks[b].body);
             let mut kept = Vec::with_capacity(body.len());
+            let mut barriers = BarrierState::default();
+            let mut dropped_kept = false;
             for i in body {
                 map_operands(&mut self.insts[i as usize].op, |v| {
                     let v = resolve(&repl, v);
@@ -882,13 +1240,24 @@ impl Module {
                     _ => false,
                 };
                 if unchanging && let Some(key) = self.key(i) {
-                    if let Some(&first) = known.get(&key) {
+                    // [`table_near`]: a host table's read far above is read again here (and
+                    // the handles and bounds made from it are made again from this one).
+                    let close = |first: V| match (near, first) {
+                        (Some(n), V::Inst(f)) if class == Effect::Reads && self.fixed_read(i, false) => {
+                            pos[i as usize].saturating_sub(pos[f as usize]) <= n
+                        }
+                        _ => true,
+                    };
+                    let was = known.get(&key).copied();
+                    if let Some(first) = was
+                        && close(first)
+                    {
                         repl[i as usize] = Some(first);
                         changed = true;
                         continue;
                     }
                     known.insert(key.clone(), V::Inst(i));
-                    added.push(key);
+                    added.push((key, was));
                 }
                 // Reads of memory, and wave operations (the same lanes run
                 // the whole block): the block's own earlier one.
@@ -903,10 +1272,128 @@ impl Module {
                     }
                     read.insert(key, V::Inst(i));
                 }
+                if passes & BARRIERS != 0 {
+                    match &self.insts[i as usize].op {
+                        Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => {
+                            barriers.reset();
+                        }
+                        Op::Load(ptr) => {
+                            let root = self.ptr_root(*ptr);
+                            barriers.on_load(root);
+                        }
+                        Op::Call(f, args) => {
+                            let f = *f;
+                            if self.funcs[f as usize].name == "dx.op.barrier" {
+                                if let Some(mode) = self.barrier_mode(f, args) {
+                                    // 1. Adjacent covered barrier: drop B2 if prev covers all its bits.
+                                    if let Some(prev) = barriers.adj
+                                        && (mode & prev) == mode
+                                    {
+                                        changed = true;
+                                        continue;
+                                    }
+                                    // 2. RAR TGSM-only middle barrier bounded on the right by a covering group+TGSM barrier.
+                                    if let RarState::AfterMid {
+                                        anchor_mode,
+                                        mid_mode,
+                                        mid_pos,
+                                        saw_lds_load: true,
+                                    } = barriers.rar
+                                        && (mode & 9) == 9
+                                        && BarrierState::is_group_tgsm_only(mid_mode)
+                                        && (mid_mode & anchor_mode) == mid_mode
+                                        && (mid_mode & mode) == mid_mode
+                                    {
+                                        kept[mid_pos] = u32::MAX;
+                                        dropped_kept = true;
+                                        changed = true;
+                                    }
+                                    let pos = kept.len();
+                                    barriers.adj = Some(mode);
+                                    barriers.dead_tail =
+                                        BarrierState::is_group_tgsm_only(mode).then_some(pos);
+                                    barriers.rar = if (mode & 9) == 9 {
+                                        match barriers.rar {
+                                            RarState::AfterAnchor {
+                                                anchor_mode,
+                                                saw_lds_load: true,
+                                            } if BarrierState::is_group_tgsm_only(mode)
+                                                && (mode & anchor_mode) == mode =>
+                                            {
+                                                RarState::AfterMid {
+                                                    anchor_mode,
+                                                    mid_mode: mode,
+                                                    mid_pos: pos,
+                                                    saw_lds_load: false,
+                                                }
+                                            }
+                                            _ => RarState::AfterAnchor {
+                                                anchor_mode: mode,
+                                                saw_lds_load: false,
+                                            },
+                                        }
+                                    } else {
+                                        RarState::None
+                                    };
+                                } else {
+                                    barriers.reset();
+                                }
+                            } else {
+                                match class {
+                                    Effect::Pure => {}
+                                    Effect::Reads => {
+                                        if self.is_readonly_srv_read(i, f, args, no_buf_stores) {
+                                            barriers.on_readonly_srv_read();
+                                        } else {
+                                            barriers.reset();
+                                        }
+                                    }
+                                    Effect::Lanes => barriers.on_lanes(),
+                                    Effect::Writes => {
+                                        if self.is_non_lds_sink_store(f) {
+                                            barriers.on_non_lds_sink_store();
+                                        } else {
+                                            barriers.reset();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 if class == Effect::Writes {
                     read.clear();
                 }
                 kept.push(i);
+            }
+            if passes & BARRIERS != 0 && matches!(self.blocks[b].term, Some(Term::Ret)) {
+                if let RarState::AfterMid {
+                    mid_mode,
+                    mid_pos,
+                    saw_lds_load: true,
+                    ..
+                } = barriers.rar
+                    && BarrierState::is_group_tgsm_only(mid_mode)
+                {
+                    kept[mid_pos] = u32::MAX;
+                    dropped_kept = true;
+                    changed = true;
+                } else if let RarState::TailBeforeRet { mid_pos } = barriers.rar {
+                    kept[mid_pos] = u32::MAX;
+                    dropped_kept = true;
+                    changed = true;
+                }
+                if let Some(pos) = barriers.dead_tail
+                    && kept[pos] != u32::MAX
+                {
+                    kept[pos] = u32::MAX;
+                    dropped_kept = true;
+                    changed = true;
+                }
+            }
+            if dropped_kept {
+                kept.retain(|&x| x != u32::MAX);
             }
             self.blocks[b].body = kept;
             if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
@@ -1041,6 +1528,7 @@ impl Module {
         let mut u = Usage::default();
         let reached = self.reached();
         let wide = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Int(64);
+        let native16 = |ty: Ty| matches!(self.types[ty.0 as usize], TypeDef::Half | TypeDef::Int(16));
         // The first field of a handle's annotation: its kind, with the UAV
         // bit; the second: the component type and count.
         let annotation = |h: V| -> Option<(i64, i64)> {
@@ -1069,7 +1557,12 @@ impl Module {
             for &i in blk.phis.iter().chain(&blk.body) {
                 let inst = &self.insts[i as usize];
                 u.int64 |= wide(inst.ty);
-                for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
+                u.native_16bit |= native16(inst.ty);
+                for_each_operand(&inst.op, |v| {
+                    let ot = self.type_of(v);
+                    u.int64 |= wide(ot);
+                    u.native_16bit |= native16(ot);
+                });
                 let Op::Call(f, args) = &inst.op else {
                     continue;
                 };
@@ -1192,4 +1685,207 @@ impl Module {
             }
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn barrier_modes(&self) -> Vec<u64> {
+        let mut modes = Vec::new();
+        for blk in &self.blocks {
+            for &i in &blk.body {
+                if let Op::Call(f, args) = &self.insts[i as usize].op
+                    && let Some(mode) = self.barrier_mode(*f, args)
+                {
+                    modes.push(mode);
+                }
+            }
+        }
+        modes
+    }
+}
+
+#[cfg(test)]
+mod barrier_opt_tests {
+    use super::*;
+    use crate::emit::shader::Shader;
+
+    fn emit_barrier(s: &mut Shader, b: usize, mode: u32) {
+        let m = s.m.i32(mode);
+        let void = s.t.void;
+        s.op(b, "barrier", Attr::NoDuplicate, void, 80, &[m]);
+    }
+
+    #[test]
+    fn adj_covered_barrier_dropped_and_stronger_kept() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let a = s.m.i32(3);
+        let c = s.m.i32(5);
+        emit_barrier(&mut s, b, 11); // group + UAV + TGSM
+        let _sum = s.m.bin(b, Bin::Add, a, c);
+        emit_barrier(&mut s, b, 9); // covered by 11 across pure ALU -> drop
+        emit_barrier(&mut s, b, 15); // adds device bit 4 (not covered by 11) -> keep
+        s.m.terminate(b, Term::Ret);
+        s.m.optimise(BARRIERS);
+        assert_eq!(s.m.barrier_modes(), vec![11, 15]);
+    }
+
+    #[test]
+    fn rar_lds_middle_barrier_dropped_and_intervening_store_kept() {
+        // Positive: B(9) -> LDS load -> B(9) -> LDS load -> B(9) -> store -> Ret
+        // Middle B(9) is RAR and dropped; trailing B(9) is followed by LDS store so kept.
+        let mut s = Shader::new(false);
+        s.lds_dwords = 4;
+        let b = s.entry;
+        let lds = s.lds();
+        let zero = s.m.i32(0);
+        let one = s.m.i32(1);
+        let p0 = s.m.element(b, lds, zero);
+        let p1 = s.m.element(b, lds, one);
+        s.m.store(b, p0, one);
+        emit_barrier(&mut s, b, 9);
+        let x = s.m.load(b, p0);
+        emit_barrier(&mut s, b, 9); // RAR middle -> drop
+        let y = s.m.load(b, p1);
+        let sum = s.m.bin(b, Bin::Add, x, y);
+        emit_barrier(&mut s, b, 9); // WAR before store -> keep
+        s.m.store(b, p0, sum);
+        s.m.terminate(b, Term::Ret);
+        s.m.optimise(BARRIERS);
+        assert_eq!(s.m.barrier_modes(), vec![9, 9]);
+
+        // Negative: B(9) -> LDS load -> LDS store -> B(9) -> LDS load -> Ret
+        // Store between reads makes second B(9) a live RAW sync -> both must stay.
+        let mut neg = Shader::new(false);
+        neg.lds_dwords = 4;
+        let b = neg.entry;
+        let lds = neg.lds();
+        let zero = neg.m.i32(0);
+        let one = neg.m.i32(1);
+        let p0 = neg.m.element(b, lds, zero);
+        let p1 = neg.m.element(b, lds, one);
+        emit_barrier(&mut neg, b, 9);
+        let x = neg.m.load(b, p0);
+        neg.m.store(b, p1, x);
+        emit_barrier(&mut neg, b, 9); // live RAW -> must keep
+        let _y = neg.m.load(b, p1);
+        neg.m.terminate(b, Term::Ret);
+        neg.m.optimise(BARRIERS);
+        assert_eq!(neg.m.barrier_modes(), vec![9, 9]);
+    }
+
+    #[test]
+    fn dead_trailing_tgsm_barrier_dropped_while_uav_and_fence_only_kept() {
+        // Positive: trailing B(9) before Ret with no subsequent LDS read/write is dropped.
+        let mut s = Shader::new(false);
+        s.lds_dwords = 4;
+        let b = s.entry;
+        let lds = s.lds();
+        let zero = s.m.i32(0);
+        let p0 = s.m.element(b, lds, zero);
+        s.m.store(b, p0, zero);
+        emit_barrier(&mut s, b, 9); // live before load
+        let v = s.m.load(b, p0);
+        emit_barrier(&mut s, b, 9); // dead tail before Ret -> drop
+        let uav = s.root_uav_handle(0);
+        let undef = s.m.undef(s.t.i32);
+        let mask = s.m.i8(1);
+        let align = s.m.i32(4);
+        let void = s.t.void;
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, zero, undef, v, undef, undef, undef, mask, align]);
+        s.m.terminate(b, Term::Ret);
+        s.m.optimise(BARRIERS);
+        assert_eq!(s.m.barrier_modes(), vec![9]);
+
+        // Negative 1: trailing B(11) has UAV fence bit 2 -> must stay.
+        let mut uav_b = Shader::new(false);
+        let b = uav_b.entry;
+        emit_barrier(&mut uav_b, b, 11);
+        uav_b.m.terminate(b, Term::Ret);
+        uav_b.m.optimise(BARRIERS);
+        assert_eq!(uav_b.m.barrier_modes(), vec![11]);
+
+        // Negative 2: trailing B(8) is fence-only (no group sync bit 0) -> must stay.
+        let mut fence_only = Shader::new(false);
+        let b = fence_only.entry;
+        emit_barrier(&mut fence_only, b, 8);
+        fence_only.m.terminate(b, Term::Ret);
+        fence_only.m.optimise(BARRIERS);
+        assert_eq!(fence_only.m.barrier_modes(), vec![8]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folds_half_i16_bitcasts_and_half_compares() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i1t = m.int(1);
+        let i16t = m.int(16);
+        let f16t = m.half();
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let sink_ty = m.func_ty(void, vec![f16t, i16t, i1t, i1t, i1t]);
+        let sink = m.function("test.sink", sink_ty, None, false);
+
+        let b = m.new_block();
+        let one_i16 = m.i16(0x3C00);
+        let two_h = m.f16(0x4000);
+        let nan_h = m.f16(0x7E00);
+        let one_h = m.f16(0x3C00);
+        let sub_h = m.f16(0x0001);
+        let zero_h = m.f16(0x0000);
+        let h_from_i = m.cast(b, Cast::Bitcast, one_i16, f16t);
+        let i_from_h = m.cast(b, Cast::Bitcast, two_h, i16t);
+        let lt = m.cmp(b, pred::OLT, one_h, two_h);
+        let nan_ord = m.cmp(b, pred::ORD, nan_h, two_h);
+        let sub_gt = m.cmp(b, pred::OGT, sub_h, zero_h);
+        m.call(b, sink, vec![h_from_i, i_from_h, lt, nan_ord, sub_gt]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(FOLD | DEAD);
+        let Some(sink_call) = m.blocks[b].body.iter().copied().find(|&i| {
+            matches!(&m.insts[i as usize].op, Op::Call(_, args) if args.len() == 5)
+        }) else {
+            panic!("missing sink call");
+        };
+        let Op::Call(_, args) = &m.insts[sink_call as usize].op else {
+            unreachable!();
+        };
+        let args = args.clone();
+        assert_eq!(args[0], m.f16(0x3C00));
+        assert_eq!(args[1], m.i16(0x4000));
+        assert_eq!(args[2], m.bool(true));
+        assert_eq!(args[3], m.bool(false));
+        assert_eq!(args[4], m.bool(true));
+    }
+
+    #[test]
+    fn tracks_native_16bit_usage_and_clears_when_dead() {
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let b = m.new_block();
+        let a = m.f16(0x3C00);
+        let c = m.f16(0x4000);
+        let _dead = m.bin(b, Bin::Add, a, c);
+        m.terminate(b, Term::Ret);
+
+        assert!(m.usage().native_16bit);
+        m.optimise(DEAD);
+        assert!(!m.usage().native_16bit);
+    }
+}
+
+/// `LARP_SHADER_TABLE_NEAR=N`: [`FIXED`] gives an earlier read of one of the host's own tables
+/// (the lists of view slots, the views' shifts and strides) for a later one only when at most
+/// `N` instructions of the layout stand between them; a later read further down reads the
+/// table again. Unset (or 0): every earlier one, as before.
+fn table_near() -> Option<u32> {
+    static N: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("LARP_SHADER_TABLE_NEAR").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0)
+    })
 }

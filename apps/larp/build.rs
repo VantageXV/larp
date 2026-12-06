@@ -7,8 +7,13 @@
 //! sources: each `<16 hex>.<stage>.hlsl` into `<16 hex>.<stage>.dxil` when
 //! that is missing or older than the source or than any include (`*.hlsli`,
 //! `*.h` under `shaders/`); and a `.views` or `.interface` file beside a
-//! source is copied beside the output. A file that fails, or is misnamed,
-//! fails the build.
+//! source is copied beside the output. A source that includes
+//! `view_heap_layout.hlsli` is compiled with `-D LARP_VIEW_HEAP_SIZE=1000000u`
+//! there and again with `=2097152u` into `heap-2097152/`, its form for the
+//! 2M-slot descriptor heap. A source that includes `tile_word.hlsli` is also
+//! compiled with `-D LARP_WIDE_TILES=1` into `wide-tiles/<16 hex>.<stage>.dxil`
+//! under each of those folders, its form for a wide output's lists of screen
+//! tiles. A file that fails, or is misnamed, fails the build.
 //!
 //! The compiler is dxc: the one `DXC` names, else on a Windows host the
 //! newest of the Windows Kits, else `dxc` on the path. Flags: `-O3` (dxc's
@@ -44,6 +49,15 @@ fn main() {
     }
     replacements();
 }
+
+/// The subfolder of the output with the replacements' forms for a wide output's lists of
+/// screen tiles (`shaders/replace/tile_word.hlsli`, `LARP_WIDE_TILES`).
+const WIDE_TILES: &str = "wide-tiles";
+
+/// The subfolder of the output with the replacements' forms for the 2M-slot descriptor heap
+/// (`shaders/replace/view_heap_layout.hlsli`, `LARP_VIEW_HEAP_SIZE=2097152u`); the output's
+/// top is the 1M-slot form. Each has its own [`WIDE_TILES`] subfolder.
+const LARGE_HEAP: &str = "heap-2097152";
 
 /// A replacement's stage names and dxc's target profiles.
 const STAGES: [(&str, &str); 4] = [("compute", "cs_6_6"), ("pixel", "ps_6_6"), ("vertex", "vs_6_6"), ("mesh", "ms_6_6")];
@@ -98,14 +112,18 @@ fn dxc() -> PathBuf {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, heap_size: Option<u32>) -> Result<(), String> {
+/// `defines` are passed to dxc as `-D` (each `NAME=VALUE`).
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, defines: &[String]) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
+    // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
+    // 1.9, and the DXIL it emits is what every existing replacement uses.
     let mut command = Command::new(dxc);
-    command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"]);
-    if let Some(size) = heap_size {
-        // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
-        // 1.9, and the DXIL it emits is what every existing replacement uses.
-        command.arg(format!("-DLARP_VIEW_HEAP_SIZE={size}u"));
+    command
+        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
+        .args(defines.iter().flat_map(|d| ["-D", d.as_str()]));
+    // The RT replacements' site counters (u<SLOT_RT_COUNTS>) only in diagnostics builds.
+    if std::env::var_os("CARGO_FEATURE_DIAGNOSTICS").is_some() {
+        command.arg("-DLARP_RT_COUNTS");
     }
     let run = command
         .arg(from)
@@ -146,7 +164,7 @@ fn replacements() {
     let mut include = None;
     newest_include(&shaders, &mut include);
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>)> = Vec::new();
+    let mut jobs: Vec<(&Path, PathBuf, &'static str, Vec<String>)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -171,17 +189,39 @@ fn replacements() {
             continue;
         }
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        // A replacement with the view heap's layout (`view_heap_layout.hlsli`) is compiled
+        // for each descriptor heap size; one that reads or writes the lists of screen tiles
+        // (`tile_word.hlsli`) also in its form for a wide output's words, in each of those.
         let uses_layout = source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
-        for (dir, wide) in [(out.clone(), false), (out.join("heap-2097152"), true)] {
-            if wide && !uses_layout {
+        let tiles = source.contains("\"tile_word.hlsli\"");
+        for (heap_dir, heap_size) in [(out.clone(), 1_000_000u32), (out.join(LARGE_HEAP), 2_097_152)] {
+            let large_heap = heap_size != 1_000_000;
+            if large_heap && !uses_layout {
                 continue;
             }
-            std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
-            let to = dir.join(format!("{name}.dxil"));
-            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
-                continue;
+            for wide in [false, true] {
+                let dir = if wide { heap_dir.join(WIDE_TILES) } else { heap_dir.clone() };
+                let to = dir.join(format!("{name}.dxil"));
+                if wide && !tiles {
+                    let _ = std::fs::remove_file(&to);
+                    continue;
+                }
+                if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+                    continue;
+                }
+                let mut defines = Vec::new();
+                if uses_layout {
+                    defines.push(format!("LARP_VIEW_HEAP_SIZE={heap_size}u"));
+                }
+                if wide {
+                    defines.push("LARP_WIDE_TILES=1".to_owned());
+                }
+                if let Err(e) = std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display())) {
+                    failed.push(e);
+                    continue;
+                }
+                jobs.push((path.as_path(), to, profile, defines));
             }
-            jobs.push((path.as_path(), to, profile, uses_layout.then_some(if wide { 2_097_152 } else { 1_000_000 })));
         }
     }
     if !jobs.is_empty() {
@@ -192,8 +232,8 @@ fn replacements() {
         let (serial_jobs, parallel_jobs_list): (Vec<_>, Vec<_>) = jobs
             .into_iter()
             .partition(|(from, _, _, _)| std::fs::metadata(from).is_ok_and(|m| m.len() > HEAVY_SHADER_BYTES));
-        for (from, to, profile, heap_size) in serial_jobs {
-            if let Err(e) = compile(&compiler, from, &to, profile, heap_size) {
+        for (from, to, profile, defines) in serial_jobs {
+            if let Err(e) = compile(&compiler, from, &to, profile, &defines) {
                 failed.push(e);
             }
         }
@@ -206,10 +246,10 @@ fn replacements() {
                     scope.spawn(|| {
                         loop {
                             let index = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(&(from, ref to, profile, heap_size)) = parallel_jobs_list.get(index) else {
+                            let Some(&(from, ref to, profile, ref defines)) = parallel_jobs_list.get(index) else {
                                 break;
                             };
-                            if let Err(e) = compile(&compiler, from, to, profile, heap_size) {
+                            if let Err(e) = compile(&compiler, from, to, profile, defines) {
                                 compile_failed.lock().unwrap().push((index, e));
                             }
                         }

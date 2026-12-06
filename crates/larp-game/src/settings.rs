@@ -57,6 +57,9 @@ pub enum Target {
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
+    /// A multiplier of the cameras' vertical field of view
+    /// (`larp_hle::fov`): 1 stock, 0.5 to 2.
+    Fov,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -86,6 +89,7 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
+            Target::Fov => Some("stock"),
         }
     }
 
@@ -106,6 +110,7 @@ impl Target {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::Fov
             | Target::Language => false,
         }
     }
@@ -425,6 +430,28 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_FIRST_PERSON"),
+    },
+    Setting {
+        key: "fov",
+        page: Page::Picture,
+        label: "Field of view",
+        about: "Widens the cameras' vertical field of view by this much over the title's (the camera feels farther from the character); culling, streaming, rays and frame generation follow. Cutscenes and aiming widen too; the first-person view keeps its own. Takes effect at once. Game build 1.0.2.1 only.",
+        target: Target::Fov,
+        choices: &[
+            c("stock", 1.0),
+            c("+5%", 1.05),
+            c("+10%", 1.10),
+            c("+15%", 1.15),
+            c("+20%", 1.20),
+            c("+25%", 1.25),
+            c("+30%", 1.30),
+            c("+35%", 1.35),
+            c("+40%", 1.40),
+            c("+45%", 1.45),
+            c("+50%", 1.50),
+        ],
+        when: When::Now,
+        env: Some("LARP_FOV"),
     },
     Setting {
         key: "scaling_mode",

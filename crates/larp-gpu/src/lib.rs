@@ -17,6 +17,7 @@
 
 mod submitzones;
 pub mod framewaits;
+mod framelog;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
@@ -25,6 +26,7 @@ mod texheap;
 mod barriers;
 mod byteviews;
 mod pix;
+mod gpumarks;
 mod made;
 mod heaps;
 mod sparse;
@@ -70,6 +72,7 @@ mod copystat;
 pub mod descriptor;
 pub mod device;
 mod draw;
+mod ab;
 mod perf_flags;
 pub mod dxgi;
 pub mod fence;
@@ -81,6 +84,7 @@ mod formatviews;
 mod halves;
 pub mod hdr;
 pub(crate) mod hudless;
+mod display_awake;
 mod host;
 pub mod nvapi;
 mod indirect;
@@ -95,6 +99,7 @@ mod primitive;
 pub mod query;
 pub mod queue;
 mod queues;
+mod record_stats;
 pub mod reflex;
 pub mod regions;
 pub mod resource;
@@ -133,7 +138,7 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, set_borderless};
+pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, on_wine, set_borderless};
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;

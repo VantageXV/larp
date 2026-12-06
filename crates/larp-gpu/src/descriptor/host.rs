@@ -16,7 +16,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
-const MADE_STRIPES: usize = 64;
+mod stripes;
+use stripes::Stripes;
 
 #[repr(align(64))]
 struct MadeStripe(Mutex<()>);
@@ -61,6 +62,9 @@ fn null_kind_buf_uav(view: &View) -> u8 {
 
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
+    /// Numbered as the heaps are made, never again: a thread's block of
+    /// dynamic slots ([`Blocks`]) names its heap by it.
+    id: u64,
     cpu: usize,
     /// The heap's first shader-visible handle (`GetGPUDescriptorHandleForHeapStart`).
     gpu: u64,
@@ -78,12 +82,16 @@ pub(crate) struct HostHeap {
     /// shows, its first address and its end (both 0: no view), and under
     /// the lock whether its making was tried ([`HostHeap::heap_view`]).
     heap_view: ([std::sync::atomic::AtomicU64; 2], Mutex<bool>),
+    /// The host GPU address of the heap view's first byte (0: no view),
+    /// stored before its range ([`HostHeap::heap_view_gpu`]).
+    heap_view_gpu: std::sync::atomic::AtomicU64,
     /// The record (view index and generation) each slot was last made from
-    /// ([`HostHeap::make_from`]). Protected per-slot by `made_locks[index & 63]`
+    /// ([`HostHeap::make_from`]). Protected per slot by the heap's fixed stripe mapping
     /// so all 8 recording threads do not serialize on one global mutex.
+    stripes: Stripes,
     made_locks: Box<[MadeStripe]>,
     made: Box<[std::sync::atomic::AtomicU64]>,
-    /// Per-slot null descriptor kind (protected by `made_locks[index & 63]`)
+    /// Per-slot null descriptor kind (protected by the same stripe)
     /// so repeated `By::Write` buffer views skip redundant `null_for` driver calls.
     null_kind: Box<[std::sync::atomic::AtomicU8]>,
     /// The host resource each slot views, held while the slot does: shaders
@@ -280,6 +288,31 @@ const PORTABLE_VIEWS: u32 = 1_000_000;
 /// or past it reads.
 const UNCAPPED_VIEWS: u32 = 1 << 21;
 
+/// Finds the largest shader-visible view heap the host can create between
+/// the portable limit and the uncapped target. A failed 2M probe does not
+/// imply that every intermediate size is unsupported.
+fn largest_fitting_view_heap(mut fits: impl FnMut(u32) -> bool) -> u32 {
+    let mut low = PORTABLE_VIEWS;
+    let mut high = UNCAPPED_VIEWS;
+    if fits(high) {
+        return high;
+    }
+    // Most hosts that cannot make the 2M heap have the portable 1M cap.
+    // Test the first larger size before doing the full search on those hosts.
+    if !fits(low + 1) {
+        return low;
+    }
+    while low < high {
+        let middle = low + (high - low) / 2 + 1;
+        if fits(middle) {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    low
+}
+
 /// Picks, once, the null slot at the end of every host view heap and tells
 /// the translator now (`set_view_heap_limit`) instead of when the title's
 /// heap is made: a shader keeps the limit it was translated with, and the
@@ -310,15 +343,22 @@ pub(crate) fn probe_view_limit() {
             };
             made.is_ok()
         };
-        let missing_wide_variants = crate::shader_replace::missing_wide_variants();
-        let views = if missing_wide_variants == 0 && fits(UNCAPPED_VIEWS) {
+        let missing_large_heap_variants = crate::shader_replace::missing_large_heap_variants();
+        // A replacement program has the null slot and the heap view's slot of
+        // the 1M- or the 2M-slot heap as constants (`shader_replace::active`):
+        // between the two, it read other views than the translation's (with
+        // 1,041,451 slots on NVIDIA, the deferred lighting lost the sun).
+        // An intermediate size only with no replacements.
+        let views = if crate::shader_replace::active() == 0 {
+            largest_fitting_view_heap(fits)
+        } else if missing_large_heap_variants == 0 && fits(UNCAPPED_VIEWS) {
             UNCAPPED_VIEWS
         } else {
             PORTABLE_VIEWS
         };
         tracing::info!(
             views,
-            missing_wide_variants,
+            missing_large_heap_variants,
             "host view heaps: hold {views} views, view indices are clamped to the null slot at the end from the first \
              shader on"
         );
@@ -520,8 +560,14 @@ impl HostHeap {
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
+        let mode = std::env::var("LARP_DESCRIPTOR_STRIPES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let stripes = Stripes::new(count as usize, mode);
         let h = HostHeap {
             heap,
+            id: NEXT_HEAP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             cpu,
             gpu,
             step,
@@ -530,7 +576,9 @@ impl HostHeap {
             dynamic_base,
             sampler,
             heap_view: Default::default(),
-            made_locks: (0..MADE_STRIPES).map(|_| MadeStripe(Mutex::new(()))).collect(),
+            heap_view_gpu: Default::default(),
+            made_locks: (0..stripes.len()).map(|_| MadeStripe(Mutex::new(()))).collect(),
+            stripes,
             made: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
@@ -1001,10 +1049,154 @@ pub(crate) mod drawstat {
     }
 }
 
+static NEXT_HEAP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A thread's block of dynamic slots in a view heap, in slots, and the
+/// largest run made from one (`LARP_OPT_SLOT_BLOCKS`, see
+/// [`HostHeap::dynamic`]).
+const SLOT_BLOCK: u32 = 256;
+const SLOT_BLOCK_MOST: u32 = 64;
+/// Blocks are made only in heaps with this many dynamic slots or more, so
+/// that the blocks of all the threads stay a small part of them.
+const SLOT_BLOCK_HEAP_LEAST: u32 = 64 * SLOT_BLOCK;
+/// Heaps a thread keeps a block in at once.
+const SLOT_BLOCK_HEAPS: usize = 4;
+/// What the blocks may reserve, in slots: the blocks threads hold now
+/// ([`BLOCKS_HELD`], a whole block each, taken or not) and the rest of blocks
+/// that nobody will give back ([`BLOCK_LEFT`]). Past it no new block is made
+/// (tables come from the allocator as before), so blocks cannot run a heap
+/// out whatever the number of threads.
+const BLOCK_SLOTS_MOST: u64 = 16_384;
+/// Slots of the blocks threads hold now. Changed when a block is made or
+/// given up, not when a table is taken from one.
+static BLOCKS_HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Slots left taken that nobody will give back: the rest of the block of a
+/// thread that ended, or of a heap pushed out of a thread's list by more than
+/// [`SLOT_BLOCK_HEAPS`] others (that heap may be alive).
+static BLOCK_LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// One thread's blocks, by heap id: the next slot of the block to give and
+/// its end (indexes in the heap).
+#[derive(Default)]
+struct Blocks(Vec<(u64, u32, u32)>);
+
+impl Blocks {
+    /// `n` slots from the block of `heap`, if it has that many left.
+    fn take(&mut self, heap: u64, n: u32) -> Option<u32> {
+        let block = self.0.iter_mut().find(|b| b.0 == heap)?;
+        if block.2 - block.1 < n {
+            return None;
+        }
+        let first = block.1;
+        block.1 += n;
+        Some(first)
+    }
+
+    /// Takes the block of `heap` away, if there is one: what it had left, as
+    /// first slot and count (the count may be 0).
+    fn remove(&mut self, heap: u64) -> Option<(u32, u32)> {
+        let at = self.0.iter().position(|b| b.0 == heap)?;
+        let (_, next, end) = self.0.remove(at);
+        Some((next, end - next))
+    }
+
+    /// Starts the block of `heap` at `first`, `n` of it given. At
+    /// [`SLOT_BLOCK_HEAPS`] blocks the oldest heap's block is dropped from the
+    /// list (not given back: that heap may be gone): the slots it had left,
+    /// if one was dropped.
+    fn add(&mut self, heap: u64, first: u32, n: u32) -> Option<u32> {
+        let mut dropped = None;
+        let oldest = self.0.iter().enumerate().min_by_key(|(_, b)| b.0).map(|(at, _)| at);
+        if self.0.len() >= SLOT_BLOCK_HEAPS
+            && let Some(oldest) = oldest
+        {
+            let (_, next, end) = self.0.remove(oldest);
+            dropped = Some(end - next);
+        }
+        self.0.push((heap, first + n, first + SLOT_BLOCK));
+        dropped
+    }
+
+    fn left(&self) -> u64 {
+        self.0.iter().map(|b| u64::from(b.2 - b.1)).sum()
+    }
+}
+
+impl Drop for Blocks {
+    /// The thread ends: what its blocks have left stays taken.
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        BLOCKS_HELD.fetch_sub(self.0.len() as u64 * u64::from(SLOT_BLOCK), Relaxed);
+        BLOCK_LEFT.fetch_add(self.left(), Relaxed);
+    }
+}
+
+thread_local! {
+    static BLOCKS: std::cell::RefCell<Blocks> =
+        const { std::cell::RefCell::new(Blocks(Vec::new())) };
+}
+
 impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
+    ///
+    /// With `LARP_OPT_SLOT_BLOCKS` a thread asking for up to
+    /// [`SLOT_BLOCK_MOST`] slots takes them from a block of [`SLOT_BLOCK`] it
+    /// holds in this heap, without `next`'s lock, and takes a new block (under
+    /// the lock, what was left of the old one given back) when the block has
+    /// fewer. The slots of a block are taken in the allocator from the start
+    /// and given back one run at a time by [`HostHeap::release`], as before.
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
+        if n != 0
+            && n <= SLOT_BLOCK_MOST
+            && !self.sampler
+            && self.dynamic >= SLOT_BLOCK_HEAP_LEAST
+            && crate::perf_flags::opt_slot_blocks()
+            && let Some(first) = self.from_block(n)
+        {
+            return Some(first);
+        }
+        self.dynamic_locked(n, false)
+    }
+
+    /// `n` slots from this thread's block in this heap, a new block taken
+    /// when it has fewer; `None` when no block can be had (the caller asks
+    /// the allocator for `n`).
+    fn from_block(&self, n: u32) -> Option<u32> {
+        use std::sync::atomic::Ordering::Relaxed;
+        // (A thread's list is gone while it ends: no block, the allocator.)
+        BLOCKS
+            .try_with(|blocks| {
+                if let Some(first) = blocks.borrow_mut().take(self.id, n) {
+                    return Some(first);
+                }
+                // The block has fewer: what it has left goes back, whatever
+                // comes next.
+                let old = blocks.borrow_mut().remove(self.id);
+                if let Some((first, count)) = old {
+                    BLOCKS_HELD.fetch_sub(u64::from(SLOT_BLOCK), Relaxed);
+                    if count != 0 {
+                        self.release(first, count);
+                    }
+                }
+                if BLOCKS_HELD.load(Relaxed) + BLOCK_LEFT.load(Relaxed) >= BLOCK_SLOTS_MOST {
+                    return None;
+                }
+                let first = self.dynamic_locked(SLOT_BLOCK, true)?;
+                BLOCKS_HELD.fetch_add(u64::from(SLOT_BLOCK), Relaxed);
+                if let Some(left) = blocks.borrow_mut().add(self.id, first, n) {
+                    BLOCKS_HELD.fetch_sub(u64::from(SLOT_BLOCK), Relaxed);
+                    BLOCK_LEFT.fetch_add(u64::from(left), Relaxed);
+                }
+                Some(first)
+            })
+            .ok()
+            .flatten()
+    }
+
+    /// [`HostHeap::dynamic`]'s allocator: `n` free slots found under the
+    /// lock. `block`: a block's run, whose refusal is not one of a table.
+    fn dynamic_locked(&self, n: u32, block: bool) -> Option<u32> {
         let _zone = larp_tracy::zone_fine!("tables: take dynamic slots");
         if self.sampler || n == 0 || n > self.dynamic {
             return None;
@@ -1039,14 +1231,17 @@ impl HostHeap {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
             }
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(n, "dynamic descriptor slots: no free run, what asked for it is not made"));
-            #[cfg(feature = "diagnostics")]
-            {
-                use crate::copystat::{C, add};
-                add(C::DynamicRefused, 1);
-                add(C::DynamicNs, started.elapsed().as_nanos() as u64);
+            if !block {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!(n, "dynamic descriptor slots: no free run, what asked for it is not made"));
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::DynamicRefused, 1);
             }
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(
+                crate::copystat::C::DynamicNs,
+                started.elapsed().as_nanos() as u64,
+            );
             return None;
         };
         #[cfg(feature = "diagnostics")]
@@ -1121,6 +1316,8 @@ impl HostHeap {
         *tried = true;
         let len = len.min(larp_shader::emit::CONSTANTS_REACH);
         self.raw_at(self.dynamic_base, &buffer, 0, len);
+        // SAFETY: a live buffer.
+        self.heap_view_gpu.store(unsafe { buffer.GetGPUVirtualAddress() }, Release);
         tracing::debug!(
             "heap view: a raw view of {from:#x}+{len:#x} of the title's graphics heap fed in the card's memory at \
              view heap slot {}; tables' constants there are read through it by offset",
@@ -1129,6 +1326,25 @@ impl HostHeap {
         range[0].store(from, Release);
         range[1].store(from + len, Release);
         within(from, from + len)
+    }
+
+    /// The host GPU address of the bytes at `units` of 16 in the heap view,
+    /// an offset [`Self::heap_view`] gave: the view begins at its card
+    /// buffer's first byte, which stays for the run.
+    pub(crate) fn heap_view_gpu(&self, units: u32) -> Option<u64> {
+        let base = self.heap_view_gpu.load(std::sync::atomic::Ordering::Acquire);
+        (base != 0).then(|| base + u64::from(units) * 16)
+    }
+
+    /// The bytes the heap view shows from title address `address` on (0
+    /// outside it, or with no view): what a raw read there finds before
+    /// the view's end, past which it reads zeros.
+    pub(crate) fn heap_view_left(&self, address: u64) -> u64 {
+        use std::sync::atomic::Ordering::Acquire;
+        let (range, _) = &self.heap_view;
+        let end = range[1].load(Acquire);
+        let start = range[0].load(Acquire);
+        if end == 0 || address < start || address >= end { 0 } else { end - address }
     }
 
     /// The null slot that ends the title's slots in a view heap, what a
@@ -1189,7 +1405,7 @@ impl HostHeap {
     /// then: the decision and the null are one step to every making.
     pub(crate) fn unmake_shown(&self, index: u32, handle: u64, texture: &ID3D12Resource) -> bool {
         use windows::core::Interface;
-        let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+        let _stripe = self.made_locks[self.stripes.at(index)]
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -1222,7 +1438,7 @@ impl HostHeap {
     /// holds over its read of the record and its judgement
     /// (`super::event_record`).
     pub(crate) fn apart<R>(&self, index: u32, f: impl FnOnce() -> R) -> R {
-        let lock = &self.made_locks[(index as usize) & (MADE_STRIPES - 1)].0;
+        let lock = &self.made_locks[self.stripes.at(index)].0;
         let _made = match lock.try_lock() {
             Ok(made) => made,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -1643,6 +1859,23 @@ impl HostHeap {
         self.mirror_by(index, handle, if for_draw { By::Draw } else { By::Write })
     }
 
+    /// Lock-free fast path for sampler slots: once a sampler slot has been made
+    /// from the record currently at `handle`, skips acquiring the stripe mutex
+    /// and looking up `view_at`. Falls back to [`HostHeap::mirror`] on miss.
+    #[inline]
+    pub(crate) fn mirror_sampler_fast(&self, index: u32, handle: u64) {
+        if self.sampler && index < self.count {
+            let [tag, i, generation] = super::read_record::<3>(handle);
+            if tag == VIEW_TAG {
+                let key = u64::from(generation) << 32 | u64::from(i);
+                if key != 0 && self.made[index as usize].load(std::sync::atomic::Ordering::Acquire) == key {
+                    return;
+                }
+            }
+        }
+        let _ = self.mirror(index, handle, true);
+    }
+
     /// Makes host slot `index` from the record the title has at `handle`
     /// if it changed since, and returns the view recorded there. Buffer
     /// views are made only for draws ([`By::Draw`]), which also copy their
@@ -1693,7 +1926,7 @@ impl HostHeap {
             }
             return None;
         }
-        let stripe = &self.made_locks[(index as usize) & (MADE_STRIPES - 1)].0;
+        let stripe = &self.made_locks[self.stripes.at(index)].0;
         #[cfg(not(feature = "diagnostics"))]
         let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
         // For a draw, the wait is timed only when another thread holds
@@ -1905,7 +2138,9 @@ impl HostHeap {
                 }
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
-            self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
+            if !self.sampler {
+                self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
+            }
             #[cfg(feature = "diagnostics")]
             let _making = for_draw.then(|| {
                 drawstat::add(drawstat::MADE_BUFFERS, u64::from(view.is_buffer()));
@@ -1946,7 +2181,11 @@ impl HostHeap {
                 }
                 event.map(|(kept, _)| (kept, 0))
             } else {
-                make(&view, self.cpu(index))
+                let res = make(&view, self.cpu(index));
+                if self.sampler {
+                    self.made[index as usize].store(key, std::sync::atomic::Ordering::Release);
+                }
+                res
             };
             let mut skip_keep_none = false;
             if kept.is_none() && !self.sampler {
@@ -2002,7 +2241,7 @@ impl HostHeap {
     /// a slot never made or left null.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn describe_slot(&self, index: u32) -> Option<String> {
-        let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+        let _stripe = self.made_locks[self.stripes.at(index)]
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -2043,7 +2282,7 @@ impl HostHeap {
             return (0, 0, 0, 4);
         }
         let made = {
-            let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+            let _stripe = self.made_locks[self.stripes.at(index)]
                 .0
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -2094,7 +2333,7 @@ impl HostHeap {
             );
         }
         let made = {
-            let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+            let _stripe = self.made_locks[self.stripes.at(index)]
                 .0
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -3930,6 +4169,47 @@ fn null_view_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
 mod tests {
     use super::*;
 
+    #[test]
+    fn view_heap_probe_uses_the_largest_supported_intermediate_size() {
+        let supported = 1_700_000;
+        let mut probes = Vec::new();
+        let views = largest_fitting_view_heap(|count| {
+            probes.push(count);
+            count <= supported
+        });
+        assert_eq!(views, supported);
+        assert!(probes.contains(&UNCAPPED_VIEWS));
+        assert!(probes.contains(&(PORTABLE_VIEWS + 1)));
+        assert!(
+            probes
+                .iter()
+                .all(|count| *count > PORTABLE_VIEWS && *count <= UNCAPPED_VIEWS)
+        );
+    }
+
+    #[test]
+    fn view_heap_probe_stops_after_the_first_failed_intermediate_size() {
+        let mut probes = Vec::new();
+        let views = largest_fitting_view_heap(|count| {
+            probes.push(count);
+            count <= PORTABLE_VIEWS
+        });
+        assert_eq!(views, PORTABLE_VIEWS);
+        assert_eq!(probes.as_slice(), &[UNCAPPED_VIEWS, PORTABLE_VIEWS + 1]);
+    }
+
+    #[test]
+    fn view_heap_probe_keeps_the_portable_floor_and_uncapped_ceiling() {
+        assert_eq!(
+            largest_fitting_view_heap(|count| count <= PORTABLE_VIEWS),
+            PORTABLE_VIEWS
+        );
+        assert_eq!(
+            largest_fitting_view_heap(|count| count <= UNCAPPED_VIEWS),
+            UNCAPPED_VIEWS
+        );
+    }
+
     /// Typed buffer views of integer formats are marked in the table of
     /// strides; float, normalized, raw and structured ones are not, and the
     /// mark leaves the stride as it was. (After cool_fox 9a6c829d6.)
@@ -4003,6 +4283,49 @@ mod tests {
         assert_eq!(null_kind_buf_uav(&bare), NULL_KIND_BUF_UAV_RAW);
         assert_eq!(null_kind_buf_uav(&uav(39, 0, 1)), NULL_KIND_BUF_UAV_RAW);
         assert_eq!(null_kind_buf_uav(&uav(42, 0, 0)), NULL_KIND_BUF_UAV);
+    }
+
+    #[test]
+    fn a_block_gives_runs_in_order_and_the_rest_comes_back() {
+        let mut blocks = Blocks::default();
+        // No block yet: nothing to give, nothing to take away.
+        assert_eq!(blocks.take(1, 16), None);
+        assert_eq!(blocks.remove(1), None);
+        // A block at 1000, 16 of it given to the asker.
+        assert_eq!(blocks.add(1, 1000, 16), None);
+        assert_eq!(blocks.take(1, 16), Some(1016));
+        assert_eq!(blocks.take(1, 1), Some(1032));
+        // Another heap has none.
+        assert_eq!(blocks.take(2, 1), None);
+        // What the block cannot give is refused whole, and stays.
+        let rest = SLOT_BLOCK - 16 - 16 - 1;
+        assert_eq!(blocks.take(1, rest + 1), None);
+        assert_eq!(blocks.take(1, rest), Some(1033));
+        // Used up: taken away with nothing left.
+        assert_eq!(blocks.remove(1), Some((1000 + SLOT_BLOCK, 0)));
+        assert_eq!(blocks.left(), 0);
+        // A block with some left gives it back as one run.
+        assert_eq!(blocks.add(3, 5000, 10), None);
+        assert_eq!(blocks.left(), u64::from(SLOT_BLOCK - 10));
+        assert_eq!(blocks.remove(3), Some((5010, SLOT_BLOCK - 10)));
+        assert_eq!(blocks.remove(3), None);
+    }
+
+    #[test]
+    fn the_oldest_heaps_block_is_dropped_past_four_with_what_it_left() {
+        let mut blocks = Blocks::default();
+        for heap in 1..=SLOT_BLOCK_HEAPS as u64 {
+            assert_eq!(blocks.add(heap, heap as u32 * 1000, 1), None);
+        }
+        assert_eq!(blocks.left(), SLOT_BLOCK_HEAPS as u64 * u64::from(SLOT_BLOCK - 1));
+        // A fifth heap pushes the one with the smallest id out; its 255 are left.
+        assert_eq!(blocks.add(9, 9000, 1), Some(SLOT_BLOCK - 1));
+        assert_eq!(blocks.take(1, 1), None);
+        assert_eq!(blocks.take(2, 1), Some(2001));
+        assert_eq!(blocks.take(9, 1), Some(9001));
+        // The drop of `blocks` would move these to the counters shared with
+        // the other tests; they are not asserted here.
+        std::mem::forget(blocks);
     }
 
     /// An unordered view of the title's: format, dimension, then zeros (a
