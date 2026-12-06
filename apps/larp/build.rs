@@ -112,14 +112,15 @@ fn dxc() -> PathBuf {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-/// `defines` are passed to dxc as `-D` (each `NAME=VALUE`).
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, defines: &[String]) -> Result<(), String> {
+/// `defines` are passed to dxc as `-D` (each `NAME=VALUE`); `opt_flag` is `-O3`, or `-Od`
+/// for the NVIDIA sidecar.
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, defines: &[String], opt_flag: &str) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
     // 1.9, and the DXIL it emits is what every existing replacement uses.
     let mut command = Command::new(dxc);
     command
-        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
+        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt_flag, "-Qstrip_reflect"])
         .args(defines.iter().flat_map(|d| ["-D", d.as_str()]));
     // The RT replacements' site counters (u<SLOT_RT_COUNTS>) only in diagnostics builds.
     if std::env::var_os("CARGO_FEATURE_DIAGNOSTICS").is_some() {
@@ -164,7 +165,7 @@ fn replacements() {
     let mut include = None;
     newest_include(&shaders, &mut include);
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Vec<String>)> = Vec::new();
+    let mut jobs: Vec<(&Path, PathBuf, &'static str, Vec<String>, &'static str)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -194,11 +195,19 @@ fn replacements() {
         // (`tile_word.hlsli`) also in its form for a wide output's words, in each of those.
         let uses_layout = source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
         let tiles = source.contains("\"tile_word.hlsli\"");
-        for (heap_dir, heap_size) in [(out.clone(), 1_000_000u32), (out.join(LARGE_HEAP), 2_097_152)] {
-            let large_heap = heap_size != 1_000_000;
-            if large_heap && !uses_layout {
-                continue;
+        // 191ecaed66eea3b1 also gets an -Od sidecar under `nvidia-od/` (#1201, #1265).
+        let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
+        let mut heaps: Vec<(PathBuf, u32, &'static str)> = vec![(out.clone(), 1_000_000, "-O3")];
+        if uses_layout {
+            heaps.push((out.join(LARGE_HEAP), 2_097_152, "-O3"));
+        }
+        if needs_nvidia_od {
+            heaps.push((out.join("nvidia-od"), 1_000_000, "-Od"));
+            if uses_layout {
+                heaps.push((out.join("nvidia-od").join(LARGE_HEAP), 2_097_152, "-Od"));
             }
+        }
+        for (heap_dir, heap_size, opt_flag) in heaps {
             for wide in [false, true] {
                 let dir = if wide { heap_dir.join(WIDE_TILES) } else { heap_dir.clone() };
                 let to = dir.join(format!("{name}.dxil"));
@@ -220,7 +229,7 @@ fn replacements() {
                     failed.push(e);
                     continue;
                 }
-                jobs.push((path.as_path(), to, profile, defines));
+                jobs.push((path.as_path(), to, profile, defines, opt_flag));
             }
         }
     }
@@ -231,9 +240,9 @@ fn replacements() {
         const HEAVY_SHADER_BYTES: u64 = 150 * 1024;
         let (serial_jobs, parallel_jobs_list): (Vec<_>, Vec<_>) = jobs
             .into_iter()
-            .partition(|(from, _, _, _)| std::fs::metadata(from).is_ok_and(|m| m.len() > HEAVY_SHADER_BYTES));
-        for (from, to, profile, defines) in serial_jobs {
-            if let Err(e) = compile(&compiler, from, &to, profile, &defines) {
+            .partition(|(from, _, _, _, _)| std::fs::metadata(from).is_ok_and(|m| m.len() > HEAVY_SHADER_BYTES));
+        for (from, to, profile, defines, opt_flag) in serial_jobs {
+            if let Err(e) = compile(&compiler, from, &to, profile, &defines, opt_flag) {
                 failed.push(e);
             }
         }
@@ -246,10 +255,10 @@ fn replacements() {
                     scope.spawn(|| {
                         loop {
                             let index = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(&(from, ref to, profile, ref defines)) = parallel_jobs_list.get(index) else {
+                            let Some(&(from, ref to, profile, ref defines, opt_flag)) = parallel_jobs_list.get(index) else {
                                 break;
                             };
-                            if let Err(e) = compile(&compiler, from, to, profile, defines) {
+                            if let Err(e) = compile(&compiler, from, to, profile, defines, opt_flag) {
                                 compile_failed.lock().unwrap().push((index, e));
                             }
                         }

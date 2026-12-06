@@ -34,17 +34,6 @@
 //! view heap by index, which the layer shows in their slots (`crate::rt`
 //! "heap slots").
 //!
-//! In a run whose lists of screen tiles are wide (`larp_shader::wide_tiles`: a
-//! wide output over 4096 pixels), a replacement that makes or reads them is
-//! taken from `wide-tiles/<hash>.<stage>.dxil` in the folder instead, its form
-//! for the wide words (`tile_word.hlsli`), with the `.views` and `.interface`
-//! beside the 16:9 form.
-//!
-//! With the 2M-slot descriptor heap, every replacement is taken from
-//! `heap-2097152/` (its `wide-tiles/` in a run of wide tiles), its form for
-//! that heap's layout (`view_heap_layout.hlsli`); the heap is that large only
-//! when every usable replacement has that form.
-//!
 //! A program that does not translate has no interface to take. Its
 //! replacement comes with `<hash>.<stage>.interface` ([`Interface`]): the
 //! interface is made from the console's layout and that file
@@ -158,11 +147,10 @@ struct File {
     heap: bool,
     /// Its `.interface` file, for a program that does not translate.
     interface: Option<Interface>,
-    /// Taken in its form for wide lists of screen tiles ([`take_wide_tiles`]).
-    wide_tiles: bool,
-    /// Same program and interface compiled for the 2M-slot descriptor heap
-    /// (`<folder>/`[`LARGE_HEAP`], under its [`WIDE_TILES`] subfolder when `wide_tiles`).
-    large_heap: Option<Box<File>>,
+    /// Same program and interface compiled for the 2M-slot descriptor heap.
+    wide: Option<Box<File>>,
+    /// Sidecar `-Od` build for drivers whose compiler OOMs on the `-O3` binary.
+    od: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -196,14 +184,21 @@ struct Interface {
     samplers: Vec<([u32; 4], bool)>,
 }
 
-/// The usable file for program `hash` of `stage`.
-fn file(hash: &str, stage: &str) -> Option<&'static File> {
+fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
-    let file = files().get(&(hash.to_owned(), stage))?;
+    files().get(&(hash.to_owned(), stage))
+}
+
+fn pick_heap_variant(file: &File) -> Option<&File> {
     if larp_shader::emit::view_heap_limit() == (1 << 21) - 1 {
-        return file.large_heap.as_deref();
+        return file.wide.as_deref();
     }
     Some(file)
+}
+
+/// The usable file for program `hash` of `stage`.
+fn file(hash: &str, stage: &str) -> Option<&'static File> {
+    entry(hash, stage).and_then(pick_heap_variant)
 }
 
 /// Reads the folder, once. Called at the start of `larp run` and
@@ -212,7 +207,6 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
 pub fn open() -> Result<(), String> {
     FOLDER
         .get_or_init(|| {
-            wide_tiles();
             if switched_off() {
                 tracing::info!(
                     "shader replacements: off (LARP_SHADER_REPLACE=0), every shader is the translation's"
@@ -233,89 +227,6 @@ fn switched_off() -> bool {
     std::env::var("LARP_SHADER_REPLACE").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "none"))
 }
 
-/// The widest scene whose lists of 16 x 16 screen tiles the title's own words hold (256
-/// tiles a row: x in 8 bits).
-const STOCK_TILE_ROW: u32 = 256 * 16;
-
-/// Makes the words of the title's lists of screen tiles wide for a wide output over
-/// [`STOCK_TILE_ROW`] pixels (`LARP_DISPLAY_WIDE`; `larp_shader::wide_tiles`), before any
-/// program is translated and before the folder is read (the replacements' wide forms are
-/// taken then, [`WIDE_TILES`]). The runner stops when the wide output it asks for is not
-/// applied, so the scene is that wide whenever this is on.
-fn wide_tiles() {
-    // Ours (`LARP_DISPLAY_WIDE`), or upstream's native output asked by the
-    // environment (`LARP_NATIVE_SIZE` / `LARP_RESOLUTION`, read before the settings).
-    let native = || {
-        ["LARP_NATIVE_SIZE", "LARP_RESOLUTION"].iter().find_map(|v| {
-            let s = std::env::var(v).ok()?;
-            let (w, h) = s.trim().split_once(['x', 'X'])?;
-            Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
-        })
-    };
-    let Some((w, h)) = larp_core::display::wide().or_else(native) else {
-        return;
-    };
-    if w <= STOCK_TILE_ROW {
-        return;
-    }
-    larp_shader::wide_tiles::set(true);
-    tracing::info!(
-        width = w,
-        height = h,
-        "shaders: the lists of 16x16 screen tiles hold x in 9 bits and y in 7 (the title's 8 and 8 stop at 4096 pixels)"
-    );
-}
-
-/// The subfolder of the replacements' forms for wide lists of screen tiles (`apps/larp`
-/// `build.rs`: the sources that include `tile_word.hlsli`, compiled with `LARP_WIDE_TILES`).
-const WIDE_TILES: &str = "wide-tiles";
-
-/// The subfolder of the replacements' forms for the 2M-slot descriptor heap (`apps/larp`
-/// `build.rs`: the sources that include `view_heap_layout.hlsli`, compiled with
-/// `LARP_VIEW_HEAP_SIZE=2097152u`), with its own [`WIDE_TILES`] subfolder.
-const LARGE_HEAP: &str = "heap-2097152";
-
-/// With wide lists of screen tiles (`larp_shader::wide_tiles::on`), the files of `files`
-/// whose program makes or reads them in their wide forms, from `dir/`[`WIDE_TILES`]; how
-/// many files were refused there.
-fn take_wide_tiles(dir: &Path, files: &mut HashMap<(String, &'static str), File>) -> u64 {
-    if !larp_shader::wide_tiles::on() {
-        return 0;
-    }
-    let sub = dir.join(WIDE_TILES);
-    let Ok(entries) = std::fs::read_dir(&sub) else {
-        tracing::warn!(
-            folder = %sub.display(),
-            "shader replacements: no forms for wide lists of screen tiles; the replacements that read them see no tile right of x 4096"
-        );
-        return 1;
-    };
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
-    paths.sort();
-    let (mut taken, mut refused) = (0u64, 0u64);
-    for path in paths.into_iter().filter(|p| p.extension().is_some_and(|e| e == "dxil")) {
-        match load(&path) {
-            Ok((key, wide)) => match files.get_mut(&key) {
-                Some(file) => {
-                    file.path = wide.path;
-                    file.bytes = wide.bytes;
-                    file.digest_set = wide.digest_set;
-                    file.bindings = wide.bindings;
-                    file.wide_tiles = true;
-                    taken += 1;
-                }
-                None => tracing::debug!(file = %path.display(), "shader replacement's wide-tiles form without its file; not used"),
-            },
-            Err(why) => {
-                refused += 1;
-                tracing::warn!(file = %path.display(), "shader replacement's wide-tiles form refused: {why}; the 16:9 form is used");
-            }
-        }
-    }
-    tracing::info!(folder = %sub.display(), taken, refused, "shader replacements: forms for wide lists of screen tiles");
-    refused
-}
-
 /// The usable files, read by [`open`] at the start.
 fn files() -> &'static HashMap<(String, &'static str), File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
@@ -323,19 +234,18 @@ fn files() -> &'static HashMap<(String, &'static str), File> {
 
 /// Active replacements. Each was compiled for a fixed view heap: its null
 /// slot (999,999) and the title's heap view slot are constants in it, for the
-/// 1M-slot heap, and its [`LARGE_HEAP`] form has those of the 2M-slot heap.
+/// 1M-slot heap, and its `heap-2097152/` form has those of the 2M-slot heap.
 /// With any of them active the host heap must be one of those two sizes.
 pub(super) fn active() -> usize {
     FOLDER.get().and_then(|folder| folder.as_ref().ok()).map_or(0, HashMap::len)
 }
 
-/// Active replacements that cannot be used with the 2M-slot descriptor heap (no
-/// [`LARGE_HEAP`] form).
-pub(super) fn missing_large_heap_variants() -> usize {
+/// Active replacements that cannot be used with the wide descriptor heap.
+pub(super) fn missing_wide_variants() -> usize {
     FOLDER
         .get()
         .and_then(|folder| folder.as_ref().ok())
-        .map_or(0, |files| files.values().filter(|file| file.large_heap.is_none()).count())
+        .map_or(0, |files| files.values().filter(|file| file.wide.is_none()).count())
 }
 
 /// The replacements' folder: `LARP_SHADER_REPLACE` when set (and not
@@ -433,31 +343,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
         }
     }
-    refused += take_wide_tiles(dir, &mut files);
-    // A large-heap form inherits the 1M-slot file's interface and structure views.
-    // Only installed replacements qualify, so removing one also removes its form.
-    // A file taken in its wide-tiles form takes its large-heap form from that
-    // subfolder too; without it, it has none and the heap stays at 1M slots.
-    for file in files.values_mut() {
-        let name = file.path.file_name().expect("loaded from the folder");
-        let sub = dir.join(LARGE_HEAP);
-        let path = if file.wide_tiles { sub.join(WIDE_TILES).join(name) } else { sub.join(name) };
-        if path.is_file() {
-            match load(&path) {
-                Ok((_, mut large)) => {
-                    large.views.clone_from(&file.views);
-                    large.interface.clone_from(&file.interface);
-                    large.heap = file.heap;
-                    large.wide_tiles = file.wide_tiles;
-                    file.large_heap = Some(Box::new(large));
-                }
-                Err(why) => {
-                    refused += 1;
-                    tracing::warn!(file = %path.display(), "large-heap shader replacement refused: {why}");
-                }
-            }
-        }
-    }
+    attach_variants(dir, &mut files, &mut refused);
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
@@ -468,6 +354,48 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         "shader replacements: folder read"
     );
     Ok(files)
+}
+
+fn load_variant(path: &Path, base: &File, label: &str, refused: &mut u64) -> Option<File> {
+    if !path.is_file() {
+        return None;
+    }
+    match load(path) {
+        Ok((_, mut variant)) => {
+            variant.views.clone_from(&base.views);
+            variant.interface.clone_from(&base.interface);
+            variant.heap = base.heap;
+            Some(variant)
+        }
+        Err(why) => {
+            *refused += 1;
+            tracing::warn!(file = %path.display(), "{label} shader replacement refused: {why}");
+            None
+        }
+    }
+}
+
+/// A variant inherits the portable file's interface and structure views.
+/// Only installed replacements qualify, so removing one also removes its variant.
+fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>, refused: &mut u64) {
+    for file in files.values_mut() {
+        let fname = file
+            .path
+            .file_name()
+            .expect("loaded from the folder")
+            .to_owned();
+        file.wide = load_variant(&dir.join("heap-2097152").join(&fname), file, "wide", refused).map(Box::new);
+        if let Some(mut od) = load_variant(&dir.join("nvidia-od").join(&fname), file, "-Od", refused) {
+            od.wide = load_variant(
+                &dir.join("nvidia-od").join("heap-2097152").join(&fname),
+                file,
+                "-Od wide",
+                refused,
+            )
+            .map(Box::new);
+            file.od = Some(Box::new(od));
+        }
+    }
 }
 
 /// The (hash, stage name, stage) a file of the folder is for, by its name:
@@ -613,8 +541,8 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         views: Vec::new(),
         heap: false,
         interface: None,
-        wide_tiles: false,
-        large_heap: None,
+        wide: None,
+        od: None,
     };
     Ok(((hash, stage), file))
 }
@@ -765,40 +693,104 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
-/// Checks whether the `191ecaed66eea3b1` replacement shader should be skipped
-/// on native Windows NVIDIA drivers in the affected `616.00..621.00` range
-/// (issue #249 compiler OOM), unless overridden via `LARP_NVIDIA_SHADOW_REPLACE`.
-fn skip_nvidia_shadow_oom(hash: &str, stage: &str) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NvidiaShadowPolicy {
+    UseO3,
+    UseOd,
+    Skip,
+}
+
+/// Selects how `191ecaed66eea3b1` (`CS_ShadowRenderTiledCascades`) is loaded:
+/// - Only NVIDIA Blackwell (`RTX 50xx`) on `616.00..621.00` triggers `ptxas` OOM
+///   (#249/#230/#520/#750); it automatically selects the `-Od` sidecar (falling back to
+///   `Skip` if `nvidia-od/` is absent).
+/// - Ada/Ampere/Turing (`#1201`) keep the `-O3` replacement so blocky shadows do not regress.
+/// - `LARP_NVIDIA_SHADOW_REPLACE` overrides: `1`/`o3`/`on`, `od`, or `0`/`off`/`skip`.
+fn nvidia_shadow_policy(
+    hash: &str,
+    stage: &str,
+    env_override: Option<&str>,
+    driver_version: Option<u32>,
+    is_blackwell: bool,
+    has_od: bool,
+) -> NvidiaShadowPolicy {
     if stage != "compute" || hash != "191ecaed66eea3b1" {
-        return false;
+        return NvidiaShadowPolicy::UseO3;
     }
-    match std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok().as_deref().map(str::trim) {
-        Some("1") => return false,
-        Some("0") => return true,
+    match env_override.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "o3" | "on") => return NvidiaShadowPolicy::UseO3,
+        Some("od") => {
+            return if has_od {
+                NvidiaShadowPolicy::UseOd
+            } else {
+                NvidiaShadowPolicy::UseO3
+            };
+        }
+        Some("0" | "off" | "skip") => return NvidiaShadowPolicy::Skip,
         _ => {}
     }
-    let Some(version) = crate::host::host().and_then(|h| h.nvidia_driver_version()) else {
-        return false;
-    };
-    if (61600..62100).contains(&version) {
-        tracing::warn!(
-            hash,
-            driver = format_args!("{}.{:02}", version / 100, version % 100),
-            "shader replacement skipped on NVIDIA 616.x driver to avoid compiler OOM (#249); falling back to translated shader (set LARP_NVIDIA_SHADOW_REPLACE=1 to force)"
-        );
-        return true;
+    if is_blackwell && driver_version.is_some_and(|v| (61600..62100).contains(&v)) {
+        return if has_od {
+            NvidiaShadowPolicy::UseOd
+        } else {
+            NvidiaShadowPolicy::Skip
+        };
     }
-    false
+    NvidiaShadowPolicy::UseO3
 }
 
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
-    if skip_nvidia_shadow_oom(hash, stage) {
-        return None;
-    }
-    let file = file(hash, stage)?;
+    let base = entry(hash, stage)?;
+    let o3_variant = pick_heap_variant(base);
+    let od_variant = base.od.as_deref().and_then(pick_heap_variant);
+    let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
+    let file = if stage == "compute" && hash == "191ecaed66eea3b1" {
+        let host_info = crate::host::host();
+        let ver = host_info.and_then(|h| h.nvidia_driver_version());
+        let blackwell = host_info.is_some_and(|h| h.is_nvidia_blackwell());
+        match nvidia_shadow_policy(hash, stage, env.as_deref(), ver, blackwell, od_variant.is_some()) {
+            NvidiaShadowPolicy::Skip => {
+                if let Some(version) = ver {
+                    tracing::warn!(
+                        hash,
+                        driver = format_args!("{}.{:02}", version / 100, version % 100),
+                        "shader replacement skipped on NVIDIA Blackwell 616-620 driver (nvidia-od sidecar missing; set LARP_NVIDIA_SHADOW_REPLACE=1 to force)"
+                    );
+                } else {
+                    tracing::warn!(hash, "shader replacement skipped (LARP_NVIDIA_SHADOW_REPLACE=0)");
+                }
+                return None;
+            }
+            NvidiaShadowPolicy::UseOd => {
+                let driver = ver.map_or_else(|| "override".to_owned(), |v| format!("{}.{:02}", v / 100, v % 100));
+                tracing::info!(
+                    hash,
+                    driver = %driver,
+                    "shader replacement using -Od variant for 191ecaed66eea3b1 on NVIDIA Blackwell 616-620 driver to avoid compiler OOM (#249) while keeping shadow fixes (#1201/#1215)"
+                );
+                od_variant?
+            }
+            NvidiaShadowPolicy::UseO3 => {
+                if env
+                    .as_deref()
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("od"))
+                    && od_variant.is_none()
+                {
+                    tracing::warn!(
+                        hash,
+                        stage,
+                        "LARP_NVIDIA_SHADOW_REPLACE=od requested, but nvidia-od variant is missing; falling back to default replacement"
+                    );
+                }
+                o3_variant?
+            }
+        }
+    } else {
+        o3_variant?
+    };
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
@@ -1028,4 +1020,32 @@ pub(crate) fn report() {
          from the layout), files refused (when the folder was read or at the program's first use), files for \
          programs that do not translate"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
+
+    #[test]
+    fn nvidia_shadow_policy_scopes_oom_workaround_to_blackwell_and_selects_od() {
+        const H: &str = "191ecaed66eea3b1";
+        assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(61742), false, true), NvidiaShadowPolicy::UseO3);
+        assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(61692), false, false), NvidiaShadowPolicy::UseO3);
+
+        for drv in [61656, 61664, 61692, 61714] {
+            assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(drv), true, true), NvidiaShadowPolicy::UseOd);
+            assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(drv), true, false), NvidiaShadowPolicy::Skip);
+        }
+
+        assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(62147), true, true), NvidiaShadowPolicy::UseO3);
+        assert_eq!(nvidia_shadow_policy(H, "compute", None, None, true, true), NvidiaShadowPolicy::UseO3);
+
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("1"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("o3"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("od"), Some(61742), false, true), NvidiaShadowPolicy::UseOd);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("od"), Some(61742), false, false), NvidiaShadowPolicy::UseO3);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(61742), false, true), NvidiaShadowPolicy::Skip);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("off"), Some(62147), true, true), NvidiaShadowPolicy::Skip);
+        assert_eq!(nvidia_shadow_policy("07c93bfb77fecebb", "compute", Some("0"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
+    }
 }

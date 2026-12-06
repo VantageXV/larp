@@ -343,7 +343,7 @@ pub(crate) fn probe_view_limit() {
             };
             made.is_ok()
         };
-        let missing_large_heap_variants = crate::shader_replace::missing_large_heap_variants();
+        let missing_large_heap_variants = crate::shader_replace::missing_wide_variants();
         // A replacement program has the null slot and the heap view's slot of
         // the 1M- or the 2M-slot heap as constants (`shader_replace::active`):
         // between the two, it read other views than the translation's (with
