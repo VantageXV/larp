@@ -1998,6 +1998,7 @@ pub fn on_frame_thread(start: fn()) {
 /// threads (pipeline compiles, writers, watchers, the window) do not call
 /// it.
 pub(crate) fn frame_thread() {
+    crate::heaps::mark_frame_worker();
     if let Some(start) = ON_FRAME_THREAD.get() {
         start();
     }
@@ -14095,6 +14096,7 @@ impl Meter {
             let line_frames = std::mem::take(&mut self.line_frames) as f64;
             self.intervals_line();
             crate::framelog::flush();
+            crate::heaps::ahead_report();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
             #[cfg(feature = "diagnostics")]
