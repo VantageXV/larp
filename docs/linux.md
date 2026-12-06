@@ -110,7 +110,7 @@ Once configured, you can start the game simply with:
 ## First-Run Shader Pre-Warming & Controls
 
 - **Two-stage pipeline pre-warming**: on a cold first launch, `larp` pre-warms roughly `~60,000` startup pipelines while holding title input on the landing screen (`Compiling pipelines` bar at the top). Press **Cross (`X`) / `A` / `Enter`** after input unlocks to start loading, which triggers a second render-phase batch (`~23,500` pipelines). Both batches cache to disk for fast subsequent launches.
-- **Offline precompile (`larp precompile`)**: `PRECOMPILE=1 linux/gtapc.sh [-- options]` runs it with the same environment as a run (log: `precompile.log`). It translates every shader container of the game into the shader cache, adds the creations no run has listed yet to the list, then creates every listed pipeline (88,711 in `created-pipelines.bin`) into its blob under `cache/pipelines/blobs-<host>`: a blob that serves is kept, any other is compiled and written anew. The title still creates every pipeline itself at runtime; the precompile only makes sure the blob each creation asks for is on disk.
+- **Offline precompile (`larp precompile`)**: `linux/run.sh --precompile [-- options]` runs it with the same environment as a run (log: `precompile.log`). It translates every shader container of the game into the shader cache, adds the creations no run has listed yet to the list, then creates every listed pipeline (88,711 in `created-pipelines.bin`) into its blob under `cache/pipelines/blobs-<host>`: a blob that serves is kept, any other is compiled and written anew. The title still creates every pipeline itself at runtime; the precompile only makes sure the blob each creation asks for is on disk.
   - `--quads seen` (default; `gbuffer` is the same): beside the listed pipelines, the quad mask variants a run's draw asked for (`quad-pipelines.txt`, ~650 keys) and those of every listed pipeline in the same state class, as a run foresees them.
   - `--quads all` (or `LARP_PRECOMPILE_QUADS=all`): also the quad mask variant of every listed graphics pipeline with a pixel stage. A variant is otherwise compiled at the first draw that sets a new quad mask (434 such compiles in one 4-hour session). The variants are made through the runtime's own path (`Pending::quad_of` → `HostPipeline::new(.., quad = true)`), so the blob names are exactly the ones a draw asks for (unit test `a_precompiled_quad_variant_is_the_one_a_draw_asks_for`).
   - `--prune` (after the pass) or `--prune-only` (nothing else): counts the entries of this host's blob folder (`cache/pipelines/blobs-<host>` only; other `blobs-*` folders and anything outside `cache/pipelines` are never touched) that no listed pipeline nor quad mask variant (`all` and `seen`) reaches: blobs of older translations and states. The names are computed as a run computes them, without creating anything. A dry run by default: it prints the counts and bytes; add `--yes` to delete them. Temporary files are left alone.
@@ -118,10 +118,10 @@ Once configured, you can start the game simply with:
 
     ```sh
     # full precompile, every quad mask variant, blobs carrying the code
-    LARP_PIPELINE_DRIVER_CACHE=0 PRECOMPILE=1 linux/gtapc.sh -- --quads all
+    LARP_PIPELINE_DRIVER_CACHE=0 linux/run.sh --precompile -- --quads all
     # then see what is stale under this host's key, and delete it
-    PRECOMPILE=1 linux/gtapc.sh -- --prune-only
-    PRECOMPILE=1 linux/gtapc.sh -- --prune-only --yes
+    linux/run.sh --precompile -- --prune-only
+    linux/run.sh --precompile -- --prune-only --yes
     ```
 - **Pipelines the title creates in play** (a new area's) are queued for the workers ahead of the background warm of listed pipelines and of foreseen quad mask variants, and behind only those a draw is waiting for, so their compile is done or underway by their first draw.
 - **Overlays & windowing**:
@@ -136,7 +136,7 @@ Once configured, you can start the game simply with:
 
 ### `LARP_CARD_TIMES=phases` / `=1` (any build, the normal log)
 
-Set `LARP_CARD_TIMES=phases` (e.g. `LARP_CARD_TIMES=phases ./linux/run.sh`; `linux/gtapc-bench.sh` defaults to it). Host lists then take GPU timestamps, and the title's render-phase hook is installed (it is otherwise only in Tracy builds) so work is grouped by the title's render phase. With the variable unset (or `0`) nothing is timestamped or hooked.
+Set `LARP_CARD_TIMES=phases` (e.g. `LARP_CARD_TIMES=phases ./linux/run.sh`). Host lists then take GPU timestamps, and the title's render-phase hook is installed (it is otherwise only in Tracy builds) so work is grouped by the title's render phase. With the variable unset (or `0`) nothing is timestamped or hooked.
 
 Two modes, the same `card …` rows:
 
