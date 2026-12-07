@@ -180,6 +180,75 @@ fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
     Some((heap, heap.index(handle)?))
 }
 
+/// Makes the host descriptors for `count` contiguous slots starting at `dst`
+/// (each `step` bytes), resolving the shader-visible heap and its host heap
+/// once instead of once per slot.
+fn mirror_range(dst: u64, count: u32, step: u64, by: host::By) {
+    if count == 0 {
+        return;
+    }
+    // SAFETY: null, or a list published for the run.
+    let Some(heaps) =
+        (unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() })
+    else {
+        return;
+    };
+    let last = dst.saturating_add(u64::from(count - 1).saturating_mul(step));
+    let Some(&(start, end, at)) = heaps
+        .iter()
+        .find(|&&(start, end, _)| start <= last && dst < end)
+    else {
+        return;
+    };
+    if dst < start {
+        // Range starts below this shader-visible heap and runs into it: fall back
+        // to per-slot mirroring to match main's slot-by-slot loop identically.
+        for i in 0..u64::from(count) {
+            mirror(dst + i * step, by);
+        }
+        return;
+    }
+    // SAFETY: a heap is in the list until it is dropped, and the title
+    // writes no descriptor into a heap it is releasing ([`SHADER_HEAPS_READ`]).
+    let heap = unsafe { &*(at as *const Heap) };
+    let Some(first_index) = heap.index(dst) else {
+        for i in 0..u64::from(count) {
+            mirror(dst + i * step, by);
+        }
+        return;
+    };
+    let expected_step = u64::from(increment(heap.desc.kind).unwrap_or(0));
+    if expected_step != step
+        || last >= end
+        || u64::from(first_index) + u64::from(count) > u64::from(heap.desc.count)
+    {
+        for i in 0..u64::from(count) {
+            mirror(dst + i * step, by);
+        }
+        return;
+    }
+    if let Some(host) = heap.host.get() {
+        if let Some(host) = host {
+            for i in 0..count {
+                host.mirror_by(first_index + i, dst + u64::from(i) * step, by);
+            }
+        }
+        return;
+    }
+    let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+    match heap.host.get() {
+        None => pending.extend(first_index..first_index + count),
+        Some(host) => {
+            drop(pending);
+            if let Some(host) = host {
+                for i in 0..count {
+                    host.mirror_by(first_index + i, dst + u64::from(i) * step, by);
+                }
+            }
+        }
+    }
+}
+
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap.
 fn mirror(handle: u64, by: host::By) {
@@ -566,7 +635,7 @@ struct Views {
     shapes: usize,
 }
 
-static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
+static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     list: Paged::new(),
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
@@ -733,7 +802,7 @@ fn shape_number(shape: Shape) -> Option<u32> {
             #[cfg(feature = "diagnostics")]
             had(2);
             match VIEWS
-                .lock()
+                .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .shape(shape, h)
             {
@@ -1066,7 +1135,13 @@ fn words_for(view: View) -> [u32; 2] {
         }
         _ => {}
     }
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
+    {
+        let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(&i) = views.index.get(&view) {
+            return [i, views.list[i as usize].1];
+        }
+    }
+    VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(view)
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -1080,7 +1155,7 @@ fn words_for(view: View) -> [u32; 2] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
     let each = size_of::<(View, u32)>() as u64;
     let shape = size_of::<Shape>() as u64;
     let (mut constants, mut placed) = (0, 0);
@@ -1519,7 +1594,7 @@ pub(crate) fn forget(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
-    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
@@ -1555,7 +1630,7 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
-            let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
             let (view, current) = views.list.get(i as usize)?;
             (*current == generation).then(|| view.clone())
         }
@@ -1861,25 +1936,24 @@ pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], 
 pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
     let _zone = larp_tracy::zone_fine!("views: the title copies views");
     let step = u64::from(increment(kind).unwrap_or(0));
+    if dst == 0 || src == 0 {
+        return;
+    }
     let len = u64::from(count) * step;
-    if dst != 0 && src != 0 {
-        // Slot by slot, each write counted in its stripe ([`writing`]); from
-        // the last slot back where the destination overlaps the source past
-        // its start, as a copy of the whole range would.
-        let back = dst > src && dst < src + len;
-        for k in 0..u64::from(count) {
-            let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
-            let _writing = writing(dst + at);
-            // SAFETY: both ranges are descriptor slots the title owns.
-            unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
-        }
-        for i in 0..u64::from(count) {
-            mirror(dst + i * step, host::By::Write);
-        }
-        // The only writes into the title's persistent tables.
-        if kind == VIEWS_KIND {
-            crate::tablefill::written(dst, len);
-        }
+    // Slot by slot, each write counted in its stripe ([`writing`]); from
+    // the last slot back where the destination overlaps the source past
+    // its start, as a copy of the whole range would.
+    let back = dst > src && dst < src + len;
+    for k in 0..u64::from(count) {
+        let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
+        let _writing = writing(dst + at);
+        // SAFETY: both ranges are descriptor slots the title owns.
+        unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
+    }
+    mirror_range(dst, count, step, host::By::Write);
+    // The only writes into the title's persistent tables.
+    if kind == VIEWS_KIND {
+        crate::tablefill::written(dst, len);
     }
 }
 
@@ -2134,5 +2208,101 @@ mod tests {
         assert_eq!(norm_uav[10], uav[10]);
         assert_eq!(norm_uav[11], uav[11]);
         assert_eq!(&norm_uav[12..], &[0; 4]);
+    }
+
+    #[test]
+    fn copy_scatter_gather_handles_zero_sized_null_sizes_and_split_ranges() {
+        use super::{VIEWS_KIND, copy, increment};
+
+        let step = increment(VIEWS_KIND).unwrap() as usize;
+        assert_eq!(step, 32);
+
+        // Source has 5 distinct 32-byte slots; destination has 5 slots split across
+        // [0, 2, 0, 3] ranges while source is split across [1, 0, 4].
+        let mut src_buf = vec![0u8; 5 * step];
+        for i in 0..5 {
+            src_buf[i * step..(i + 1) * step].fill((0xA0 + i) as u8);
+        }
+        let mut dst_buf = vec![0u8; 5 * step];
+        let src_base = src_buf.as_ptr() as u64;
+        let dst_base = dst_buf.as_mut_ptr() as u64;
+
+        let src_starts = [src_base, src_base + step as u64, src_base + step as u64];
+        let src_sizes = [1u32, 0, 4];
+        let dst_starts = [dst_base, dst_base, dst_base + 2 * step as u64, dst_base + 2 * step as u64];
+        let dst_sizes = [0u32, 2, 0, 3];
+
+        copy(
+            std::ptr::null(),
+            dst_starts.len() as u32,
+            dst_starts.as_ptr(),
+            dst_sizes.as_ptr(),
+            src_starts.len() as u32,
+            src_starts.as_ptr(),
+            src_sizes.as_ptr(),
+            VIEWS_KIND,
+        );
+        assert_eq!(dst_buf, src_buf);
+
+        // Null size arrays mean 1 descriptor per range.
+        let mut dst_one = vec![0u8; 2 * step];
+        let s1 = [src_base + 4 * step as u64, src_base];
+        let d1 = [dst_one.as_mut_ptr() as u64, dst_one.as_mut_ptr() as u64 + step as u64];
+        copy(
+            std::ptr::null(),
+            2,
+            d1.as_ptr(),
+            std::ptr::null(),
+            2,
+            s1.as_ptr(),
+            std::ptr::null(),
+            VIEWS_KIND,
+        );
+        assert_eq!(&dst_one[..step], &src_buf[4 * step..5 * step]);
+        assert_eq!(&dst_one[step..], &src_buf[..step]);
+    }
+
+    #[test]
+    fn mirror_range_queues_what_per_slot_mirror_would() {
+        use super::{VIEWS_KIND, copy_simple, shader_heaps_change, test_view_heap};
+        let step = 32u64;
+        let mut buf = vec![0u8; 64 * 32];
+        let src = vec![0u8; 64 * 32];
+        let base = buf.as_mut_ptr() as u64;
+        let mut heap = test_view_heap(); // 32 slots, shader-visible, no host heap
+        heap.start = base + 16 * step;
+        let at = std::ptr::from_ref::<super::Heap>(&heap) as usize;
+        shader_heaps_change(|h| h.push((heap.start, heap.end(), at)));
+        let s = src.as_ptr() as u64;
+        copy_simple(std::ptr::null(), 8, base + 10 * step, s, VIEWS_KIND); // starts below the heap
+        copy_simple(std::ptr::null(), 3, base + 20 * step, s, VIEWS_KIND); // inside
+        copy_simple(std::ptr::null(), 4, base + 46 * step, s, VIEWS_KIND); // runs past the end
+        let pending = heap.pending.lock().unwrap().clone();
+        shader_heaps_change(|h| h.retain(|&(_, _, h)| h != at));
+        assert_eq!(pending, [0, 1, 4, 5, 6, 30, 31]);
+    }
+
+    #[test]
+    fn words_for_racing_on_one_new_view_makes_one_entry() {
+        use super::{VIEWS, View, words_for};
+        use std::sync::{Arc, Barrier};
+        let mut raw = [0u32; 13];
+        raw[0] = 0x2267_0001;
+        let v = View::Sampler(raw);
+        let b = Arc::new(Barrier::new(8));
+        let hs: Vec<_> = (0..8)
+            .map(|_| {
+                let (b, v) = (b.clone(), v.clone());
+                std::thread::spawn(move || {
+                    b.wait();
+                    words_for(v)
+                })
+            })
+            .collect();
+        let words: Vec<[u32; 2]> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(words.iter().all(|w| *w == words[0]));
+        let views = VIEWS.read().unwrap();
+        assert_eq!(views.list.iter().filter(|(x, _)| *x == v).count(), 1);
+        assert_eq!(views.index.get(&v), Some(&words[0][0]));
     }
 }
