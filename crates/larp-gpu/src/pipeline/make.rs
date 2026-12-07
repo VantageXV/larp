@@ -1388,7 +1388,7 @@ fn listed() {
         let began = Instant::now();
         let bytes = super::created::container_bytes();
         let mut stored = super::created::ListedShaders::new(&bytes);
-        crate::shader_cache::preload_containers(stored.containers());
+        super::preload::containers(stored.containers());
         let with_variant = super::created::quads();
         let drawn = super::created::drawn();
         let limit = keep_limit();
