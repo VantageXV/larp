@@ -2165,7 +2165,7 @@ pub(crate) fn driver_background_after_load() {
         return;
     };
     let asked = asked.trim().to_ascii_lowercase();
-    if !matches!(asked.as_str(), "commit" | "off" | "pin") {
+    if !matches!(asked.as_str(), "commit" | "off" | "pin" | "pin1") {
         return;
     }
     // Once: the title may build its render phases again.
@@ -2173,8 +2173,8 @@ pub(crate) fn driver_background_after_load() {
     if ONCE.swap(true, Ordering::Relaxed) {
         return;
     }
-    if asked == "pin" {
-        pin_driver_background();
+    if asked.starts_with("pin") {
+        pin_driver_background(if asked == "pin1" { 1 } else { 2 });
         return;
     }
     let Some(host) = host() else {
@@ -2243,8 +2243,9 @@ pub(crate) fn driver_background_after_load() {
 /// with them slows the thread on the core, and they kept two to three of
 /// eight cores so for minutes in play. (Asking the runtime itself,
 /// `SetBackgroundProcessingMode`, is refused outside Windows' developer
-/// mode.) The work is the same, only slower to end.
-fn pin_driver_background() {
+/// mode.) The work is the same, only slower to end. `pin1`: the last
+/// logical processor alone. Once a minute the CPU time they took is logged.
+fn pin_driver_background(processors: u32) {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, LocalFree};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -2258,7 +2259,7 @@ fn pin_driver_background() {
     unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) };
     let mut mask = 0usize;
     for bit in (0..usize::BITS).rev() {
-        if process & (1 << bit) != 0 && mask.count_ones() < 2 {
+        if process & (1 << bit) != 0 && mask.count_ones() < processors {
             mask |= 1 << bit;
         }
     }
@@ -2280,7 +2281,9 @@ fn pin_driver_background() {
         }
     };
     let spawned = std::thread::Builder::new().name("larp-driver-background".into()).spawn(move || {
-        let mut pinned = std::collections::HashSet::new();
+        let mut pinned = std::collections::HashMap::new();
+        let mut rounds = 0u32;
+        let mut last_total = 0u64;
         // SAFETY: no arguments.
         let pid = unsafe { GetCurrentProcessId() };
         loop {
@@ -2293,14 +2296,18 @@ fn pin_driver_background() {
                 let mut more = unsafe { Thread32First(snapshot, &mut entry) } != 0;
                 while more {
                     let id = entry.th32ThreadID;
-                    if entry.th32OwnerProcessID == pid && !pinned.contains(&id) {
+                    if entry.th32OwnerProcessID == pid && !pinned.contains_key(&id) {
                         // SAFETY: a thread of our own process.
                         let thread = unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_INFORMATION, 0, id) };
                         if !thread.is_null() {
                             if name_of(thread).starts_with("D3D Background Thread") {
                                 // SAFETY: an open thread of ours.
                                 if unsafe { SetThreadAffinityMask(thread, mask) } != 0 {
-                                    pinned.insert(id);
+                                    // Kept open to read its times.
+                                    pinned.insert(id, thread as usize);
+                                    // SAFETY: as below.
+                                    more = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
+                                    continue;
                                 }
                             }
                             // SAFETY: we opened it.
@@ -2320,12 +2327,37 @@ fn pin_driver_background() {
                     );
                 }
             }
+            rounds += 1;
+            if rounds == 1 || rounds % 12 == 0 {
+                let total: u64 = pinned.values().map(|&t| thread_cpu_100ns(t)).sum();
+                // The first round only takes what they took before.
+                if rounds > 1 {
+                    tracing::info!(
+                        threads = pinned.len(),
+                        cpu_s = format_args!("{:.1}", (total - last_total.min(total)) as f64 / 1e7),
+                        "driver background work (LARP_DRIVER_BACKGROUND=pin): CPU time its threads took in the last minute"
+                    );
+                }
+                last_total = total;
+            }
             std::thread::sleep(std::time::Duration::from_secs(5));
         }
     });
     if spawned.is_err() {
         tracing::warn!("driver background work (LARP_DRIVER_BACKGROUND=pin): no thread to look for them, left as it is");
     }
+}
+
+/// A thread's kernel and user time, in 100 ns units; 0 if unreadable.
+fn thread_cpu_100ns(thread: usize) -> u64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    let (mut a, mut b, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    let at = |t: &FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    // SAFETY: a thread handle we keep open; four out values.
+    if unsafe { windows_sys::Win32::System::Threading::GetThreadTimes(thread as _, &mut a, &mut b, &mut k, &mut u) } == 0 {
+        return 0;
+    }
+    at(&k) + at(&u)
 }
 
 /// The host GPU, created on first use; `None` without one (a run then
