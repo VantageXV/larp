@@ -600,7 +600,7 @@ impl Paged {
     fn get(&self, i: usize) -> Option<&(View, u32)> {
         self.pages.get(i / PAGE_ENTRIES)?.get(i % PAGE_ENTRIES)
     }
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(test, feature = "diagnostics"))]
     fn iter(&self) -> impl Iterator<Item = &(View, u32)> {
         self.pages.iter().flatten()
     }
