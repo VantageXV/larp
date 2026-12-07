@@ -25,10 +25,6 @@ use super::game::{TLS_SCRIPT, base, peek, plausible, read};
 const SCRIPT_CALL: usize = 0x03DE_1F10;
 /// Its first bytes: `push r15 / r14 / r12 / rsi / rdi / rbp / rbx; sub rsp, 30h`.
 const SCRIPT_CALL_ENTRY: [u8; 14] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x30];
-/// The table of loaded programs (an object: its `vtable[3]` finds a program
-/// by its name hash, as the title's linker does).
-const PROGRAMS: usize = 0x06C3_2280;
-const FIND_PROGRAM: usize = 0x18;
 /// In a program: its name hash, its version (111) and its code.
 const PROGRAM_NAME: usize = 0x10;
 const PROGRAM_VERSION: usize = 0x18;
@@ -100,29 +96,6 @@ struct Reference {
     program: usize,
 }
 
-/// The loaded program named `hash`, if any.
-///
-/// # Safety
-/// On a script thread, the title running.
-pub(super) unsafe fn program(hash: u32) -> Option<usize> {
-    // SAFETY: (all below) the title's table and its lookup, called as its linker calls it.
-    unsafe {
-        let table = read::<usize>(base() + PROGRAMS)?;
-        let vtable = read::<usize>(table)?;
-        let find = read::<usize>(vtable + FIND_PROGRAM)?;
-        if !plausible(find) {
-            return None;
-        }
-        let find: unsafe extern "C" fn(usize, u32) -> usize = std::mem::transmute(find);
-        let program = find(table, hash);
-        let ok = plausible(program)
-            && read::<u32>(program + PROGRAM_NAME) == Some(hash)
-            && read::<u16>(program + PROGRAM_VERSION) == Some(VERSION)
-            && read::<usize>(program + PROGRAM_CODE).is_some_and(plausible);
-        ok.then_some(program)
-    }
-}
-
 /// The script thread running on this OS thread (`block` its TLS block of
 /// the title's), if any.
 ///
@@ -165,14 +138,20 @@ fn import(program: usize, name: u32) -> Option<usize> {
     (1..count).map(|i| imports + i * IMPORT_SIZE).find(|&entry| peek::<u32>(entry + IMPORT_NAME) == Some(name))
 }
 
-/// Whether the script `thread` runs can call into program `name`: it is
-/// that program or imports it.
+/// Program `name` as the script `thread` runs links it, if it does (it is
+/// that program or imports it): the program its root program's import
+/// holds, checked to be a program of that name and version, with code.
 ///
 /// # Safety
 /// As [`root`].
-pub(super) unsafe fn imports(thread: usize, name: u32) -> bool {
+unsafe fn linked(thread: usize, name: u32) -> Option<usize> {
     // SAFETY: forwarded.
-    unsafe { root(thread) }.and_then(|root| import(root, name)).is_some()
+    let entry = import(unsafe { root(thread) }?, name)?;
+    let program = peek::<usize>(entry).filter(|&p| plausible(p))?;
+    let ok = peek::<u32>(program + PROGRAM_NAME) == Some(name)
+        && peek::<u16>(program + PROGRAM_VERSION) == Some(VERSION)
+        && peek::<usize>(program + PROGRAM_CODE).is_some_and(plausible);
+    ok.then_some(program)
 }
 
 /// The address of `field` (a byte offset) in program `name`'s statics on
@@ -233,10 +212,7 @@ pub(super) unsafe fn call(block: usize, program: u32, offset: u32, args: &[u64],
         if state != RUNNING {
             return Err(Failed::NoThread);
         }
-        if !imports(thread, program) {
-            return Err(Failed::NoProgram(program));
-        }
-        let at = self::program(program).ok_or(Failed::NoProgram(program))?;
+        let at = linked(thread, program).ok_or(Failed::NoProgram(program))?;
         let kept = Kept {
             frame: read::<usize>(thread + FRAME).ok_or(Failed::NoThread)?,
             entry: read::<usize>(thread + ENTRY_FRAME).ok_or(Failed::NoThread)?,
@@ -297,8 +273,9 @@ pub(super) mod fake {
         unsafe { (b.as_mut_ptr().cast::<u8>().add(offset) as *mut T).write_unaligned(v) };
     }
 
-    /// A program named `name` with `types` type records (each naming the
-    /// program) and imports `(name, statics offset)` (the first itself).
+    /// A program named `name` (version 111, with code) with `types` type
+    /// records (each naming the program) and imports `(name, statics
+    /// offset)`, the first itself; the others hold no program until linked.
     pub(in super::super) struct Program {
         pub(in super::super) program: Vec<u64>,
         pub(in super::super) types: Vec<u64>,
@@ -314,6 +291,8 @@ pub(super) mod fake {
             };
             let program = at(&p.program);
             put(&mut p.program, PROGRAM_NAME, name);
+            put(&mut p.program, PROGRAM_VERSION, VERSION);
+            put(&mut p.program, PROGRAM_CODE, program);
             put(&mut p.program, TYPE_COUNT, types);
             put(&mut p.program, TYPES, at(&p.types));
             put(&mut p.program, IMPORT_COUNT, imports.len() as u32);
@@ -325,12 +304,20 @@ pub(super) mod fake {
                 put(&mut p.imports, i * IMPORT_SIZE + IMPORT_NAME, name);
                 put(&mut p.imports, i * IMPORT_SIZE + IMPORT_STATICS, statics);
             }
+            if !imports.is_empty() {
+                put(&mut p.imports, 0, program);
+            }
             p
         }
 
         /// The address of type record `index`.
         pub(in super::super) fn record(&self, index: u32) -> usize {
             at(&self.types) + index as usize * TYPE_SIZE
+        }
+
+        /// Import `index` made to hold `other`.
+        pub(in super::super) fn link(&mut self, index: usize, other: &Program) {
+            put(&mut self.imports, index * IMPORT_SIZE, at(&other.program));
         }
     }
 
@@ -349,8 +336,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn statics_are_found_through_the_root_programs_imports() {
-        let root = Program::new(0x5B5E_EFFE, 0, &[(0x5B5E_EFFE, 0), (0x08D1_7348, 0x40), (0x0E8E_47D1, 0x100)]);
+    fn statics_and_programs_are_found_through_the_root_programs_imports() {
+        let service = Program::new(0x0E8E_47D1, 0, &[(0x0E8E_47D1, 0)]);
+        let mut root = Program::new(0x5B5E_EFFE, 0, &[(0x5B5E_EFFE, 0), (0x08D1_7348, 0x40), (0x0E8E_47D1, 0x100)]);
+        root.link(2, &service);
         let statics = block(0x1000);
         let thread = thread(&root, &statics);
         let t = at(&thread);
@@ -359,10 +348,19 @@ mod tests {
             assert_eq!(root_name(t), Some(0x5B5E_EFFE));
             assert_eq!(static_address(t, 0x0E8E_47D1, 8), Some(at(&statics) + 0x108));
             assert_eq!(static_address(t, 0x08D1_7348, 0x4868), Some(at(&statics) + 0x40 + 0x4868));
-            assert!(imports(t, 0x5B5E_EFFE) && imports(t, 0x08D1_7348) && imports(t, 0x0E8E_47D1));
-            assert!(!imports(t, 0xB6CB_0CEB));
-            assert_eq!(static_address(t, 0xB6CB_0CEB, 0), None);
+            assert_eq!(static_address(t, 0xB6CB_0CEB, 0), None, "not imported");
+            assert_eq!(linked(t, 0x0E8E_47D1), Some(at(&service.program)));
+            assert_eq!(linked(t, 0x5B5E_EFFE), Some(at(&root.program)), "the script itself");
+            assert_eq!(linked(t, 0x08D1_7348), None, "an import holding no program");
+            assert_eq!(linked(t, 0xB6CB_0CEB), None, "not imported");
         }
+        let mut other = Program::new(0x1111_1111, 0, &[(0x1111_1111, 0)]);
+        put(&mut other.program, PROGRAM_VERSION, 0x6Eu16);
+        let mut root = Program::new(0x5B5E_EFFE, 0, &[(0x5B5E_EFFE, 0), (0x0E8E_47D1, 0x100)]);
+        root.link(1, &other);
+        let thread2 = fake::thread(&root, &statics);
+        // SAFETY: as above.
+        assert_eq!(unsafe { linked(at(&thread2), 0x0E8E_47D1) }, None, "another program, another version");
     }
 
     #[test]
