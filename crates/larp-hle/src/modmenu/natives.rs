@@ -235,7 +235,7 @@ mod tests {
     #[test]
     fn a_handler_id_is_read_from_the_cold_block() {
         // The shape of 0x144a7e950 (_APPLY_VEHICLE_PRESET_BY_HASH).
-        let mut code = vec![0xCCu8; 160];
+        let mut code = [0xCCu8; 160];
         let body = [
             0x56, 0x57, 0x48, 0x83, 0xEC, 0x38, // push rsi; push rdi; sub rsp, 38h
             0x83, 0x79, 0x10, 0x00, // cmp dword [rcx+10h], 0
