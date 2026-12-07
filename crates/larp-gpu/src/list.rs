@@ -398,7 +398,11 @@ fn fresh_list(kind: usize) -> Option<crate::host::HostList> {
             list.open();
             Some(list)
         }
-        None => crate::host::host().and_then(|h| h.new_list_of(kind).ok()),
+        None => crate::host::host().and_then(|h| {
+            let mut list = h.new_list_of(kind).ok()?;
+            list.mark_title();
+            Some(list)
+        }),
     }
 }
 
@@ -488,7 +492,13 @@ fn part_queue(list_kind: u32, host: &crate::host::HostList) -> Option<usize> {
 /// opens it on the thread that records ([`reset`]). One that has run, or a
 /// new one.
 fn spare_list(kind: usize) -> Option<crate::host::HostList> {
-    idle_list(kind).or_else(|| crate::host::host().and_then(|h| h.new_closed_list_of(kind).ok()))
+    idle_list(kind).or_else(|| {
+        crate::host::host().and_then(|h| {
+            let mut list = h.new_closed_list_of(kind).ok()?;
+            list.mark_title();
+            Some(list)
+        })
+    })
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -1066,7 +1076,10 @@ fn new_list(
         newer: [0; 256],
         uploads: Default::default(),
         host: crate::host::host().and_then(|h| match h.new_list_of(crate::queues::list_kind(kind)) {
-            Ok(list) => Some(list),
+            Ok(mut list) => {
+                list.mark_title();
+                Some(list)
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "command lists: no host command list");
                 None
@@ -1276,6 +1289,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
         if !host.is_empty() {
             crate::cardzones::work_barrier();
+            list.noted_barrier();
             #[cfg(feature = "diagnostics")]
             crate::barriers::other_barrier(list);
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
