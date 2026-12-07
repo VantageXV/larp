@@ -5,6 +5,13 @@
 use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
+#[cfg(test)]
+thread_local! {
+    /// `(sampler, nonuniform)` of each view-heap handle made on this thread
+    /// ([`Shader::heap_handle`]), for tests.
+    pub(crate) static HEAP_HANDLES: std::cell::RefCell<Vec<(bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Where the shader reads its user data: `b0` in this space.
 pub const USER_DATA_SPACE: u32 = 0;
 /// Where immediate samplers are bound: `s<n>` in this space.
@@ -52,7 +59,21 @@ pub const VIEW_SIGNED: u32 = 1 << 30;
 /// offset the console finds outside the view stays outside it), and takes
 /// it from the bytes a size query reports. Root views have their own
 /// dword for it ([`USER_VIEW_BIAS`]).
+///
+/// A slot that shows a host ray-tracing structure has [`SHIFT_STRUCTURE`]
+/// there instead.
 pub const SLOT_SHIFTS: u8 = 253;
+
+/// The [`SLOT_SHIFTS`] dword of a host view heap slot that shows a host
+/// ray-tracing structure (`larp_gpu::rt::show`), and of no other slot. A
+/// replacement that picks a structure from the view heap by a slot it reads
+/// from memory (a light record's) traces only a slot with it
+/// (`shaders/replace/trace_shadow_rays.hlsli` `shows_structure`): any other
+/// descriptor read as a structure is undefined, and on AMD RDNA 2 the walk
+/// took its bytes as a node address, page-faulted in the descriptor range
+/// and removed the device, or never ended and hung the GPU, at the world's
+/// first frames. No raw read goes through such a slot, so no offset takes it.
+pub const SHIFT_STRUCTURE: u32 = 0x80;
 
 /// `t<SLOT_TABLES>` in [`ROOT_CBV_SPACE`] is a raw buffer of host view
 /// slots the host binds for the stage: a view table's user-data dword is
@@ -308,6 +329,14 @@ pub fn view_title_limit() -> u32 {
     TITLE_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: the calls of the last shader [`Shader::finish`] wrote on this
+    /// thread, before the module's clean-up ([`super::bitcode::Module::calls`]).
+    pub(crate) static LAST_CALLS: std::cell::RefCell<Vec<(String, Vec<super::bitcode::CallArg>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,
@@ -344,6 +373,15 @@ pub(crate) struct Shader {
     lds: Option<V>,
     main: V,
     pub entry: usize,
+    /// Byte offsets known to lie below [`CONSTANTS_REACH`] (the start of a
+    /// table's constants): adding a constant below 2^16 to one cannot wrap,
+    /// so [`Shader::op`] may bound such a sum by its base.
+    pub bounded: std::collections::HashSet<V>,
+    /// The bytes a raw view begins early by (`lower.rs` `view_shift`):
+    /// below `CONSTANTS_REACH`, so a constant below 2^16 added to one
+    /// cannot wrap. (Not [`Shader::bounded`]: a bound on the shift alone
+    /// is shared by loads far apart, which keeps it live across them.)
+    pub shifts: std::collections::HashSet<V>,
 }
 
 impl Shader {
@@ -430,6 +468,8 @@ impl Shader {
             lds: None,
             main,
             entry,
+            bounded: Default::default(),
+            shifts: Default::default(),
         }
     }
 
@@ -480,6 +520,8 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        #[cfg(test)]
+        record(|| name.to_owned());
         // A buffer offset or element index stays below 2 GiB of bytes.
         // Offsets the title computes from data wrap to near 2^32 (a record
         // before the first, `(x - 1) * stride`); the console reads zeros
@@ -491,7 +533,8 @@ impl Shader {
         // project's pull requests 526 and 542 measured the same on an RTX
         // 5090). Clamped, the access is still past every host buffer, which
         // is bounded as before.
-        let bounded: Vec<V>;
+        let mut bounded_stack = [V::Const(0); 16];
+        let bounded_heap: Vec<V>;
         let args = match opcode {
             // rawBufferLoad, rawBufferStore: bytes. bufferLoad, bufferStore:
             // elements of at most 16 bytes. atomicCompareExchange, atomicBinOp:
@@ -501,28 +544,93 @@ impl Shader {
                 let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
                 let i32t = self.t.i32;
                 if args.len() > at && self.m.type_of(args[at]) == i32t {
-                    let last = self.m.i32(most);
-                    let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
-                    let mut all = args.to_vec();
-                    all[at] = v;
-                    bounded = all;
-                    &bounded[..]
+                    // (Byte offsets only: an element index wraps by other steps.)
+                    let v = if matches!(opcode, 139 | 140) {
+                        self.bound(block, args[at], most)
+                    } else {
+                        let last = self.m.i32(most);
+                        self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last])
+                    };
+                    if args.len() <= bounded_stack.len() {
+                        bounded_stack[..args.len()].copy_from_slice(args);
+                        bounded_stack[at] = v;
+                        &bounded_stack[..args.len()]
+                    } else {
+                        let mut all = args.to_vec();
+                        all[at] = v;
+                        bounded_heap = all;
+                        &bounded_heap[..]
+                    }
                 } else {
                     args
                 }
             }
             _ => args,
         };
-        let mut params = vec![self.t.i32];
-        params.extend(args.iter().map(|&a| self.m.type_of(a)));
-        let fty = self.m.func_ty(ret, params);
-        self.m.ptr(fty);
-        let f = self
-            .m
-            .function(&format!("dx.op.{name}"), fty, Some(attr), false);
-        let mut all = vec![self.m.i32(opcode)];
-        all.extend(args);
+        let f = if let Some(f) = self.m.existing_dx_op(name, ret, self.t.i32, args) {
+            f
+        } else {
+            let mut params = Vec::with_capacity(1 + args.len());
+            params.push(self.t.i32);
+            params.extend(args.iter().map(|&a| self.m.type_of(a)));
+            let fty = self.m.func_ty(ret, params);
+            self.m.ptr(fty);
+            self.m
+                .function(&format!("dx.op.{name}"), fty, Some(attr), false)
+        };
+        let mut all = Vec::with_capacity(1 + args.len());
+        all.push(self.m.i32(opcode));
+        all.extend_from_slice(args);
         self.m.call(block, f, all)
+    }
+
+    /// `min(x, most)` for [`Shader::op`]'s bound (`dx.op.binary` UMin). Of
+    /// a sum `base + k` with a constant `k`, the bound is put on the base:
+    /// `min(base, CONSTANTS_REACH) + k` for a [`Shader::bounded`] or
+    /// [`Shader::shifts`] base (below that already, so the sum cannot
+    /// wrap), else `min(base, most - 64) + k` for `k` below 64 (the dwords
+    /// of one console load). That differs from the sum's bound only where
+    /// both lie past every host view (the largest shows `CONSTANTS_REACH`
+    /// bytes), or for a base within 64 bytes below 2^32 whose sum wraps
+    /// past 0: the load then reads nothing where it read the first bytes
+    /// (`bound_tests`). The loads of one base then differ by
+    /// constants alone, and the host compiler merges them and takes the
+    /// constant as the instruction's offset, as the console code does,
+    /// instead of a bound per dword.
+    fn bound(&mut self, block: usize, x: V, most: u32) -> V {
+        let i32t = self.t.i32;
+        let split = self.m.add_operands(x).and_then(|(a, b)| {
+            let k = |v: V| self.m.int_sum(v);
+            match (k(a), k(b)) {
+                (_, Some(k)) => Some((a, k)),
+                (Some(k), _) => Some((b, k)),
+                _ => None,
+            }
+        });
+        // One bound per base, whatever `k`: a base known to lie below
+        // `CONSTANTS_REACH` keeps that bound (it changes nothing there, and
+        // `k` up to `most - CONSTANTS_REACH` keeps the sum within `most`);
+        // any other, 64 below `most`. (A sum between that and `most` is past
+        // every host buffer either way: the largest raw view shows
+        // `CONSTANTS_REACH` bytes.)
+        if let Some((base, k)) = split
+            && k > 0
+        {
+            let reach = CONSTANTS_REACH as u32;
+            let (last, most_k) = if self.bounded.contains(&base) || self.shifts.contains(&base) {
+                (reach, most - reach)
+            } else {
+                (most - 64, 63)
+            };
+            if k <= most_k {
+                let last = self.m.i32(last);
+                let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[base, last]);
+                let k = self.m.i32(k);
+                return self.m.bin(block, super::bitcode::Bin::Add, v, k);
+            }
+        }
+        let last = self.m.i32(most);
+        self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[x, last])
     }
 
     /// The handle of the user-data constant buffer, made in the entry block.
@@ -675,6 +783,8 @@ impl Shader {
     }
 
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
+        #[cfg(test)]
+        record(|| format!("handle {props0:#x} {props1:#x}"));
         let p = [self.m.i32(props0), self.m.i32(props1)];
         let p = self.m.aggregate(self.t.props, &p);
         self.op(
@@ -723,6 +833,8 @@ impl Shader {
         } else {
             flags::RESOURCE_HEAP
         };
+        #[cfg(test)]
+        HEAP_HANDLES.with(|h| h.borrow_mut().push((sampler, nonuniform)));
         let (s, n) = (self.m.bool(sampler), self.m.bool(nonuniform));
         let h = self.op(
             block,
@@ -844,6 +956,8 @@ impl Shader {
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        #[cfg(test)]
+        LAST_CALLS.with(|c| *c.borrow_mut() = self.m.calls());
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
@@ -1448,4 +1562,211 @@ mod mesh_ls32_tests {
             assert_eq!(bad.threads, Some([128, 1, 1]), "{label} must preserve threads=[128,1,1]");
         }
     }
+}
+
+#[cfg(test)]
+mod bound_tests {
+    //! `Shader::bound` (raw-load offsets): where it puts the bound, and
+    //! that the value it gives is the sum's own bound wherever the
+    //! commit message says the two agree.
+    use super::super::bitcode::{Bin, Cast, V};
+    use super::{CONSTANTS_REACH, Shader};
+
+    const MOST: u32 = 0x7fff_ffc0;
+
+    /// A value the module cannot fold: a float constant's bits.
+    fn opaque(s: &mut Shader) -> V {
+        let f = s.m.f32(0x3f80_0000);
+        let i32t = s.t.i32;
+        s.m.cast(s.entry, Cast::Bitcast, f, i32t)
+    }
+
+    /// What `bound` made of `base + k`: `Some((bound on the base, k))`, or
+    /// `None` for a bound on the sum itself.
+    fn hoisted(s: &mut Shader, base: V, k: u32) -> Option<(u32, u32)> {
+        let kv = s.m.i32(k);
+        let x = s.m.bin(s.entry, Bin::Add, base, kv);
+        let v = s.bound(s.entry, x, MOST);
+        let umin = |s: &Shader, v: V| {
+            let (name, args) = s.m.call_of(v).expect("a call");
+            assert_eq!(name, "dx.op.binary.i32");
+            assert_eq!(s.m.int_value(args[0]), Some(40), "UMin");
+            (args[1], s.m.int_value(args[2]).expect("a constant bound") as u32)
+        };
+        match s.m.add_operands(v) {
+            Some((m, add)) => {
+                let (of, last) = umin(s, m);
+                assert_eq!(of, base, "the bound is on the base");
+                Some((last, s.m.int_value(add).unwrap() as u32))
+            }
+            None => {
+                let (of, last) = umin(s, v);
+                assert_eq!((of, last), (x, MOST), "the sum's own bound");
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn small_constants_bound_the_base_64_below_the_end() {
+        let mut s = Shader::new(false);
+        let base = opaque(&mut s);
+        for k in [4, 12, 60, 63] {
+            assert_eq!(hoisted(&mut s, base, k), Some((MOST - 64, k)), "k = {k}");
+        }
+        // 0, 64 and up, and negative constants keep the sum's bound.
+        for k in [0, 64, 4096, 0xffff_fffc] {
+            assert_eq!(hoisted(&mut s, base, k), None, "k = {k}");
+        }
+    }
+
+    #[test]
+    fn bases_below_the_reach_keep_their_values() {
+        let reach = CONSTANTS_REACH as u32;
+        for set in [0, 1] {
+            let mut s = Shader::new(false);
+            let base = opaque(&mut s);
+            if set == 0 { s.bounded.insert(base) } else { s.shifts.insert(base) };
+            for k in [4, 0x5d0, 0xffc0] {
+                assert_eq!(hoisted(&mut s, base, k), Some((reach, k)), "k = {k:#x}");
+            }
+            // Past `MOST - CONSTANTS_REACH` the sum could pass `MOST`.
+            assert_eq!(hoisted(&mut s, base, 0xffc1), None);
+        }
+    }
+
+    /// The bound's value, as the host computes it.
+    fn old(base: u32, k: u32) -> u32 {
+        base.wrapping_add(k).min(MOST)
+    }
+    fn new(base: u32, k: u32, last: u32) -> u32 {
+        base.min(last).wrapping_add(k)
+    }
+
+    #[test]
+    fn the_new_bound_agrees_with_the_old_but_at_the_stated_edges() {
+        let reach = CONSTANTS_REACH as u32;
+        // A bounded base (below the reach): the same everywhere.
+        for k in [4, 0x100, 0xffc0] {
+            for base in [0, 1, 0x1000, reach - 0x40, reach - 1, reach] {
+                assert_eq!(new(base, k, reach), old(base, k), "base {base:#x} k {k:#x}");
+            }
+        }
+        // Any other base, k below 64: the same, or both past every view
+        // (the largest raw view shows CONSTANTS_REACH bytes), or a base
+        // within 64 below 2^32 whose sum wraps past 0: it read the
+        // buffer's first bytes and now reads past every view.
+        let mut bases: Vec<u32> = vec![0, 1, 0x1000, reach - 1, reach, 0x8000_0000];
+        bases.extend((MOST - 70)..=(MOST + 70));
+        bases.extend((u32::MAX - 70)..=u32::MAX);
+        for k in [4, 12, 60, 63] {
+            for &base in &bases {
+                let (n, o) = (new(base, k, MOST - 64), old(base, k));
+                let wrapped = base.checked_add(k).is_none();
+                assert!(
+                    n == o || (n >= reach && o >= reach) || (wrapped && o < k && n >= reach),
+                    "base {base:#x} k {k}: old {o:#x} new {n:#x}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emit::bitcode::{Bin, Term};
+
+    fn slow_op(
+        s: &mut Shader,
+        block: usize,
+        name: &str,
+        attr: Attr,
+        ret: Ty,
+        opcode: u32,
+        args: &[V],
+    ) -> V {
+        let mut params = vec![s.t.i32];
+        params.extend(args.iter().map(|&a| s.m.type_of(a)));
+        let fty = s.m.func_ty(ret, params);
+        s.m.ptr(fty);
+        let f = s.m.function(&format!("dx.op.{name}"), fty, Some(attr), false);
+        let mut all = vec![s.m.i32(opcode)];
+        all.extend(args);
+        s.m.call(block, f, all)
+    }
+
+    fn build_shader(use_fast: bool) -> Vec<u8> {
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let b = s.entry;
+        let h_srv = s.root_srv_handle(0);
+        let h_uav = s.root_uav_handle(1);
+        let zero = s.m.i32(0);
+        let one = s.m.i32(1);
+        let undef = s.m.undef(s.t.i32);
+        let four = s.m.i32(4);
+        let mask = s.m.i8(15);
+        let i32t = s.t.i32;
+        let res_ret = s.t.res_ret;
+        let voidt = s.t.void;
+        let mut acc = zero;
+        for step in 0..16u32 {
+            let off = s.m.i32(step * 4);
+            let loaded = if use_fast {
+                s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h_srv, off, undef, mask, four])
+            } else {
+                let last = s.m.i32(0x7fff_ffc0);
+                let clamped = slow_op(&mut s, b, "binary.i32", Attr::ReadNone, i32t, 40, &[off, last]);
+                slow_op(&mut s, b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h_srv, clamped, undef, mask, four])
+            };
+            let v0 = s.m.extract(b, loaded, 0);
+            let sum = if use_fast {
+                s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[v0, acc])
+            } else {
+                slow_op(&mut s, b, "binary.i32", Attr::ReadNone, i32t, 40, &[v0, acc])
+            };
+            acc = s.m.bin(b, Bin::Add, sum, one);
+        }
+        let store_off = s.m.i32(64);
+        if use_fast {
+            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, store_off, undef, acc, acc, acc, acc, mask, four]);
+        } else {
+            let last = s.m.i32(0x7fff_ffc0);
+            let clamped = slow_op(&mut s, b, "binary.i32", Attr::ReadNone, i32t, 40, &[store_off, last]);
+            slow_op(&mut s, b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, clamped, undef, acc, acc, acc, acc, mask, four]);
+        }
+        s.m.terminate(b, Term::Ret);
+        s.finish()
+    }
+
+    #[test]
+    fn shader_op_fast_path_matches_slow_path_bit_exact() {
+        assert_eq!(build_shader(true), build_shader(false));
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// While set ([`recording`]): the `dx.op` calls a translation on this
+    /// thread emits, by name, and its handles' properties, in order.
+    static RECORDED: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn record(what: impl FnOnce() -> String) {
+    RECORDED.with(|r| {
+        if let Some(all) = r.borrow_mut().as_mut() {
+            all.push(what());
+        }
+    });
+}
+
+/// Runs `f`, and gives what it emitted ([`RECORDED`]) with its result.
+#[cfg(test)]
+pub(crate) fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+    RECORDED.with(|r| *r.borrow_mut() = Some(Vec::new()));
+    let out = f();
+    let all = RECORDED.with(|r| r.borrow_mut().take()).unwrap_or_default();
+    (out, all)
 }

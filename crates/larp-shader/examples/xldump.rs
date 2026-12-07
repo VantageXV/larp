@@ -44,7 +44,7 @@ fn main() {
                         let cost = h.user_data_dwords() as usize + 2 * h.root_cbvs.len()
                             + h.root_srvs.iter().map(|s| if tab(s) { 1 } else { 2 }).sum::<usize>()
                             + 2 * h.root_uavs.len();
-                        println!("{id} ok {:?} cost={cost} ud={} cbv={} srv={} uav={} creads={} tcbv={} rootcost={}", sh.stage, h.user_data_dwords(), h.root_cbvs.len(), h.root_srvs.len(), h.root_uavs.len(), h.constant_reads.len(), h.table_cbvs.len(), h.root_cost());
+                        println!("{id} ok {:?} cost={cost} ud={} cbv={} srv={} uav={} creads={} tcbv={} rootcost={} split_y={}", sh.stage, h.user_data_dwords(), h.root_cbvs.len(), h.root_srvs.len(), h.root_uavs.len(), h.constant_reads.len(), h.table_cbvs.len(), h.root_cost(), h.split_y);
                     }
                     Ok(Err(e)) => println!("{id} err {e:?}"),
                     Err(_) => println!("{id} panic"),

@@ -29,6 +29,12 @@ pub(crate) struct QueueDesc {
     nodes: u32,
 }
 
+static NEXT_PIX_OWNER: AtomicU64 = AtomicU64::new(1);
+
+fn next_pix_owner() -> u64 {
+    NEXT_PIX_OWNER.fetch_add(1, Ordering::Relaxed)
+}
+
 /// The title reads the list type right after the header.
 #[repr(C)]
 struct Queue {
@@ -38,8 +44,57 @@ struct Queue {
     /// What the queue was given after a wait for a fence that had not been
     /// reached, in order; it runs when the fence gets there.
     held: std::sync::Mutex<VecDeque<Held>>,
+    /// Unique ID of this title queue so shared host queues can unwind and
+    /// re-open scopes safely across interleaved `BeginEvent` / `EndEvent`
+    /// and queue drops.
+    pix_owner: u64,
+    /// Set once [`crate::pix::QueueEventStack`] holds tracked scope or
+    /// rejected-overflow state for this queue on its host queue.
+    pix_active: AtomicBool,
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
+
+impl Queue {
+    fn record_pix_begin(&self, begin: impl FnOnce(u64) -> crate::pix::BeginOutcome) {
+        if begin(self.pix_owner).is_tracked() {
+            self.pix_active.store(true, Ordering::Release);
+        }
+    }
+
+    fn record_pix_end(&self, end: impl FnOnce(u64)) {
+        if self.pix_active.load(Ordering::Acquire) {
+            end(self.pix_owner);
+        }
+    }
+
+    fn drop_pix_owner(&mut self, drop_owner: impl FnOnce(u64, u32)) {
+        if std::mem::replace(self.pix_active.get_mut(), false) {
+            drop_owner(self.pix_owner, self.kind);
+        }
+    }
+
+    fn drop_pix_with_cell(&mut self, cell: &std::sync::OnceLock<Option<crate::host::Host>>) {
+        self.drop_pix_owner(|owner, kind| {
+            if let Some(host) = crate::host::initialized(cell) {
+                host.queue_pix_drop_owner(kind, owner);
+            }
+        });
+    }
+}
+
+impl Drop for Queue {
+    fn drop(&mut self) {
+        self.drop_pix_with_cell(crate::host::host_cell());
+    }
+}
+
+/// One queued PIX operation on a waiting title queue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PixOp {
+    SetMarker(String),
+    BeginEvent(String),
+    EndEvent,
+}
 
 /// One thing a waiting queue holds back.
 enum Held {
@@ -57,6 +112,8 @@ enum Held {
     Run(Vec<crate::list::Detached>, Vec<usize>, [u64; 2], Option<usize>),
     /// A signal of the queue's, due after what it holds before it.
     Signal(usize, u64),
+    /// A PIX marker/event operation ordered behind held waits/submissions.
+    Pix(PixOp),
 }
 
 /// The queues that hold something (their addresses). A queue is taken off
@@ -385,6 +442,88 @@ fn submit_cut(this: This, lists: &[This]) {
     release_held(false, Releaser::Queue);
 }
 
+/// [`submit_cut`] with the submit worker (`crate::subq`): what reads the
+/// title's lists is done in the title's call, which may reset them once it
+/// returns (which of them wait for memory values, their host sides taken,
+/// frame generation's note of an upscaler dispatch); the rest, from the
+/// look at what the queue holds on, is the worker's ([`submit_given`]),
+/// in the order of the title's queue calls.
+///
+/// The lists before the first that waits are taken whole
+/// (`crate::list::detach`), as [`submit_cut`] takes them when the queue
+/// holds nothing; if it holds something by the time the worker gets to
+/// them, they go behind it as one part with no waits, which is what
+/// `crate::list::detach_parts` makes of lists without waits.
+fn submit_cut_given(this: This, lists: &[This]) {
+    let first = lists.iter().position(|&l| crate::list::cut_list(l)).unwrap_or(lists.len());
+    #[cfg(feature = "diagnostics")]
+    crate::capture::op(this as usize, || {
+        let named: Vec<String> = lists
+            .iter()
+            .map(|&l| match crate::list::host_list(l) {
+                Some(h) => format!("{:#x}", std::ptr::from_ref(h) as usize),
+                None => format!("title {l:?}"),
+            })
+            .collect();
+        format!(
+            "SUBMIT queue kind {:?} lists {named:?} (given to the submit worker; the first {first} whole, the rest part by part)",
+            Some(queue(this).kind),
+        )
+    });
+    let whole = (first > 0).then(|| crate::list::detach(&lists[..first]));
+    crate::dlssfg::submitted(lists);
+    let parts = if first < lists.len() { crate::list::detach_parts(&lists[first..]) } else { Vec::new() };
+    let lists = lists.len();
+    let queue_at = this as usize;
+    crate::subq::give(move || submit_given(queue_at as This, whole, parts, lists));
+}
+
+/// The submit worker's half of [`submit_cut_given`].
+fn submit_given(
+    this: This,
+    whole: Option<(Vec<crate::list::Detached>, Vec<usize>)>,
+    parts: crate::list::Parts,
+    count: usize,
+) {
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
+    let kind = queue(this).kind;
+    if let Some((taken, order)) = whole {
+        // Only the worker gives the queue anything: what it holds now can
+        // only shrink before the lists are sent or held.
+        let holds = !lock(&queue(this).held).is_empty();
+        if holds {
+            lock(&queue(this).held).push_back(Held::Run(taken, order, [0; 2], None));
+            waiting_add(this as usize);
+        } else {
+            let _ = host.execute_late(taken, order, crate::queues::for_kind(kind), [0; 2]);
+        }
+    }
+    if !parts.is_empty() {
+        static SEEN: AtomicU64 = AtomicU64::new(0);
+        if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
+            tracing::debug!(
+                kind,
+                lists = count,
+                parts = parts.len(),
+                waits = parts.iter().map(|p| p.0.len()).sum::<usize>(),
+                "queues: a submission is given to its queue part by part (its lists wait for memory values; submit worker)"
+            );
+        }
+        {
+            let mut held = lock(&queue(this).held);
+            for (waits, taken, order, on) in parts {
+                held.extend(waits.into_iter().map(Held::Value));
+                held.push_back(Held::Run(taken, order, [0; 2], on));
+            }
+        }
+        waiting_add(this as usize);
+    }
+    release_held(false, Releaser::Queue);
+}
+
 /// Adds `what()` to what the queue holds, if it holds anything (it waits
 /// for a fence): whether it was added.
 fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
@@ -400,6 +539,10 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
 }
 
 fn drain_held(all: bool, queues: &mut Vec<usize>) {
+    drain_held_with(all, queues, emit_pix_op);
+}
+
+fn drain_held_with(all: bool, queues: &mut Vec<usize>, mut on_pix: impl FnMut(&Queue, PixOp)) {
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
@@ -563,6 +706,11 @@ fn drain_held(all: bool, queues: &mut Vec<usize>) {
                             crate::fence::set(fence as This, value);
                         }
                     }
+                    Held::Pix(op) => {
+                        // SAFETY: `q` is a live `Queue` kept alive while `drain_held` runs.
+                        let q_ref = unsafe { &*(q as *const Queue) };
+                        on_pix(q_ref, op);
+                    }
                 }
                 moved = true;
             }
@@ -665,6 +813,11 @@ pub(crate) fn held_report() -> Vec<String> {
             Some(Held::Value(wait)) => format!("{wait:?} (in memory now: {:?})", wait.now()),
             Some(Held::Run(_, order, _, _)) => format!("a submission of {} lists", order.len()),
             Some(&Held::Signal(fence, value)) => format!("a signal of the fence {fence:#x} to {value}"),
+            Some(Held::Pix(op)) => match op {
+                PixOp::SetMarker(name) => format!("a PIX marker ({name})"),
+                PixOp::BeginEvent(name) => format!("a PIX event ({name})"),
+                PixOp::EndEvent => "a PIX event end".to_string(),
+            },
         };
         let count = |f: fn(&Held) -> bool| held.iter().filter(|h| f(h)).count();
         let signals: Vec<String> = held
@@ -727,6 +880,8 @@ pub(crate) extern "system" fn create(
         kind: desc.kind,
         desc,
         held: Default::default(),
+        pix_owner: next_pix_owner(),
+        pix_active: AtomicBool::new(false),
     });
     object::hand_out(QUEUE, queue, iid, &QUEUE_IIDS, out)
 }
@@ -783,6 +938,8 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 extern "system" fn release(this: This) -> u32 {
     let mut held_releasing = false;
     let count = object::release_boxed_held::<Queue, _>(this, || {
+        // What the submit worker has not run yet may name the queue.
+        crate::subq::flush();
         let one = releasing(Releaser::Queue);
         held_releasing = true;
         let mut waiting = lock(&WAITING);
@@ -805,6 +962,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         return;
     }
     let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
+    let called = std::time::Instant::now();
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
@@ -817,9 +975,16 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             lists.iter().flat_map(|&l| crate::list::host_parts(l)),
         );
         if !this.is_null() {
-            submit_cut(this, lists);
+            if crate::subq::on() {
+                submit_cut_given(this, lists);
+            } else {
+                submit_cut(this, lists);
+            }
+            crate::subq::executed(called);
             return;
         }
+        // (No queue: run in place, behind what the submit worker was given.)
+        crate::subq::flush();
         let kept = hold(this, || {
             let (taken, order) = crate::list::detach(lists);
             Held::Run(taken, order, [0; 2], None)
@@ -872,10 +1037,13 @@ pub(crate) struct Plane {
     resources: *const This,
     _source: *const u8,
     _placement: *const u8,
-    _colour_space: u32,
+    colour_space: u32,
     _rest: [u32; 7],
 }
 const _: () = assert!(std::mem::size_of::<Plane>() == 72);
+/// The colour space a plane in HDR10 has: PQ over BT.2020
+/// (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
+const HDR10_COLOUR_SPACE: u32 = 12;
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
 extern "system" fn execute_x(this: This, count: u32, lists: *const This, _token: u64, _flags: u32) {
@@ -892,8 +1060,105 @@ extern "system" fn signal2_x(
 ) -> HRESULT {
     signal(this, fence, value)
 }
-/// Markers and events only matter to profilers.
-extern "system" fn marker(_: This) {}
+fn pix_op_from(marker: crate::pix::DecodedMarker) -> PixOp {
+    match marker.kind {
+        crate::pix::EventKind::SetMarker => PixOp::SetMarker(marker.name),
+        crate::pix::EventKind::BeginEvent => PixOp::BeginEvent(marker.name),
+        crate::pix::EventKind::EndEvent => PixOp::EndEvent,
+    }
+}
+
+fn emit_pix_op(q: &Queue, op: PixOp) {
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    match op {
+        PixOp::SetMarker(name) => host.queue_pix_set_marker(q.kind, &name),
+        PixOp::BeginEvent(name) => {
+            q.record_pix_begin(|owner| host.queue_pix_begin_event(q.kind, owner, &name));
+        }
+        PixOp::EndEvent => {
+            q.record_pix_end(|owner| host.queue_pix_end_event(q.kind, owner));
+        }
+    }
+}
+
+fn apply_pix_marker(this: This, marker: crate::pix::DecodedMarker) {
+    apply_pix_marker_with(this, marker, crate::pix::forward_enabled(), emit_pix_op);
+}
+
+fn apply_pix_marker_with(
+    this: This,
+    marker: crate::pix::DecodedMarker,
+    forward: bool,
+    emit_now: impl FnOnce(&Queue, PixOp),
+) {
+    crate::pix::log_marker("queue", &marker);
+    if !forward || this.is_null() {
+        return;
+    }
+    let q = queue(this);
+    let op = pix_op_from(marker);
+    let mut held = lock(&q.held);
+    if !held.is_empty() {
+        held.push_back(Held::Pix(op));
+        return;
+    }
+    drop(held);
+    emit_now(q, op);
+}
+
+extern "system" fn set_marker(
+    this: This,
+    metadata: u32,
+    data: *const std::ffi::c_void,
+    size: u32,
+) {
+    // SAFETY: caller passes `data` readable for `size` bytes (or null/0) while queued.
+    if let Some(decoded) = unsafe {
+        crate::pix::decode_marker_ptr(crate::pix::EventKind::SetMarker, metadata, data, size)
+    } {
+        apply_pix_marker(this, decoded);
+    }
+}
+
+extern "system" fn begin_event(
+    this: This,
+    metadata: u32,
+    data: *const std::ffi::c_void,
+    size: u32,
+) {
+    // SAFETY: caller passes `data` readable for `size` bytes (or null/0) while queued.
+    if let Some(decoded) = unsafe {
+        crate::pix::decode_marker_ptr(crate::pix::EventKind::BeginEvent, metadata, data, size)
+    } {
+        apply_pix_marker(this, decoded);
+    }
+}
+
+extern "system" fn end_event(this: This) {
+    if crate::pix::enabled() {
+        apply_pix_marker(this, crate::pix::DecodedMarker::end_event());
+    }
+}
+
+extern "system" fn insert_gpu_marker(
+    this: This,
+    opcode: u8,
+    data: *const std::ffi::c_void,
+    size: u32,
+) {
+    // SAFETY: caller passes `data` readable for `size` bytes (or null/0) while queued.
+    if let Some(decoded) = unsafe { crate::pix::decode_gpu_marker_ptr(opcode, data, size) } {
+        apply_pix_marker(this, decoded);
+    }
+}
+
+extern "system" fn insert_timing_marker(_this: This, opcode: u8) {
+    if crate::pix::enabled() {
+        crate::pix::log_timing_marker("queue", opcode);
+    }
+}
 extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
@@ -901,6 +1166,20 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
     crate::framewaits::signalled(fence as usize, value);
+    if !this.is_null() && crate::subq::on() {
+        // Behind the submissions given to the submit worker before it: the
+        // fence moves only once they are sent (and, behind flights, run).
+        let (queue_at, fence_at) = (this as usize, fence as usize);
+        crate::subq::give(move || {
+            let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
+            let _ = signal_now(queue_at as This, fence_at as This, value);
+        });
+        return S_OK;
+    }
+    signal_now(this, fence, value)
+}
+/// [`signal`]'s work, in the title's call or on the submit worker.
+fn signal_now(this: This, fence: This, value: u64) -> HRESULT {
     // A queue that waits signals after what it holds.
     if hold(this, || Held::Signal(fence as usize, value)) {
         return S_OK;
@@ -927,6 +1206,21 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Wait);
+    if !this.is_null() && crate::subq::on() {
+        // In order with the queue's submissions and every queue's signals:
+        // the worker never waits here, it holds what comes after (below).
+        let (queue_at, fence_at) = (this as usize, fence as usize);
+        crate::subq::give(move || {
+            let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
+            wait_now(queue_at as This, fence_at as This, value);
+        });
+        return S_OK;
+    }
+    wait_now(this, fence, value);
+    S_OK
+}
+/// [`wait`]'s work, in the title's call or on the submit worker.
+fn wait_now(this: This, fence: This, value: u64) {
     if !this.is_null() {
         let now = crate::fence::value(fence);
         // Whether the title uses this at all (the first calls).
@@ -968,8 +1262,6 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             release_held(false, Releaser::Queue);
         }
     }
-    let _ = (this, value);
-    S_OK
 }
 /// Ticks per second of GPU timestamps (see [`Written::GpuTimestamp`]).
 extern "system" fn timestamp_frequency(_: This, out: *mut u64) -> HRESULT {
@@ -1083,8 +1375,30 @@ pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
-/// Shows the planes' first resources in our window, the later planes laid
-/// over the first (`crate::planes`).
+/// The plane the others are laid over: the first in the HDR10 colour space
+/// that has a resource, else the first plane.
+///
+/// Under its HDR output mode with an interface plane of its own (which a
+/// custom output size brings, through the legacy 4K interface flag), the
+/// title gives the interface first (sRGB, 8 bits) and its scene second
+/// (HDR10, 10 bits), and the console's display lays the interface over the
+/// scene. Taken as the base, the interface would set the swap chain's
+/// format (8 bits, so HDR10 never on) and the opaque scene would cover it.
+/// Otherwise (SDR, where the scene comes first, or a first plane in the
+/// HDR10 colour space) the first plane stays the base.
+fn base_plane(planes: &[Plane]) -> usize {
+    planes
+        .iter()
+        .position(|plane| {
+            plane.colour_space == HDR10_COLOUR_SPACE
+                && plane.count > 0
+                && !plane.resources.is_null()
+        })
+        .unwrap_or(0)
+}
+
+/// Shows the planes' first resources in our window, the others laid over
+/// the base plane ([`base_plane`], `crate::planes`).
 ///
 /// shortcut: every plane whole over the whole window, whatever part and
 /// placement its parameters give; the sources expected in the common
@@ -1095,6 +1409,7 @@ extern "system" fn present(
     plane_parameters: *const Plane,
     _parameters: *const u8,
 ) -> HRESULT {
+    let called = std::time::Instant::now();
     larp_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
@@ -1125,8 +1440,201 @@ extern "system" fn present(
     // run's log shows when it happens: "a wait for a memory value was not
     // met at a present" (each wait passed so, the first 16) and "a queue
     // still held a submission at a present" (once).
-    release_held_at_present(crate::host::late());
+    //
+    // With the submit worker the title's queue calls before the present
+    // are run first: the present is behind them, as on the queue. With
+    // `LARP_PRESENT_ASYNC=1` the present itself is a job of the worker's
+    // line ([`present_async`]): it runs behind the frame's submissions in
+    // the title's order (the card's order) and the title's call returns.
+    let asynchronous = present_async();
+    if !asynchronous {
+        crate::subq::flush();
+        release_held_at_present(crate::host::late());
+    }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    let all: &[Plane] = if planes > 0 && !plane_parameters.is_null() {
+        // SAFETY: the title passes `planes` plane descriptions.
+        unsafe { std::slice::from_raw_parts(plane_parameters, planes as usize) }
+    } else {
+        &[]
+    };
+    // What is shown is read from the title's plane descriptions here, in
+    // its call: they are its memory, valid for the call only; the host
+    // textures are held (`Arc`) by the job.
+    let shown = shown_planes(all);
+    if !asynchronous {
+        present_shown(frame, shown, crate::reflex::present_frame(), None);
+        crate::ab::presented();
+        // The profiler's frame: from present to present.
+        larp_tracy::frame_mark();
+        PRESENT_STATS[1].fetch_add(called.elapsed().as_micros() as u64, Ordering::Relaxed);
+        return S_OK;
+    }
+    // The Reflex frame is the one the title's submission is in now: by the
+    // time the worker presents, the title may have begun the next one.
+    let reflex = crate::reflex::present_frame();
+    PRESENTS_IN_LINE.fetch_add(1, Ordering::SeqCst);
+    crate::subq::give(move || {
+        // Counted off the line however the job ends (the worker goes on
+        // after a job that panics; the title must not wait for it for good).
+        struct Ran(std::time::Instant);
+        impl Drop for Ran {
+            fn drop(&mut self) {
+                PRESENT_STATS[0].fetch_add(1, Ordering::Relaxed);
+                PRESENT_STATS[2].fetch_add(self.0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let _line = lock(&PRESENT_DONE.0);
+                PRESENTS_IN_LINE.fetch_sub(1, Ordering::SeqCst);
+                PRESENT_DONE.1.notify_all();
+            }
+        }
+        let _ran = Ran(std::time::Instant::now());
+        let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
+        // What a queue still holds runs now, behind the frame's
+        // submissions the line has sent (see above).
+        release_held_at_present(crate::host::late());
+        present_shown(frame, shown, reflex, Some(called));
+    });
+    crate::ab::presented();
+    larp_tracy::frame_mark();
+    // How far ahead of the worker the title may run: until at most
+    // `LARP_PRESENT_AHEAD` (default 1) of its presents are in the line, its
+    // own included, so the title records frame N+1 while the worker sends
+    // frame N and presents it, and no further.
+    let ahead = present_ahead();
+    if PRESENTS_IN_LINE.load(Ordering::SeqCst) > ahead {
+        let waiting = std::time::Instant::now();
+        let mut line = lock(&PRESENT_DONE.0);
+        while PRESENTS_IN_LINE.load(Ordering::SeqCst) > ahead {
+            line = PRESENT_DONE.1.wait(line).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(line);
+        PRESENT_STATS[3].fetch_add(1, Ordering::Relaxed);
+        PRESENT_STATS[4].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+    PRESENT_STATS[1].fetch_add(called.elapsed().as_micros() as u64, Ordering::Relaxed);
+    S_OK
+}
+
+/// Whether the title's present is a job of the submit worker
+/// (`LARP_PRESENT_ASYNC`, default on, =0 off; needs the worker, `crate::subq`).
+/// Its effects the title can see, and why each stays right:
+/// - the present count ([`presented`], the frame allocators and captures
+///   number by) moves in the title's call, as before;
+/// - the frame log's row and the frame meter's interval are of the title's
+///   call time (`crate::host`'s `Host::present` is given it);
+/// - the title's plane descriptions are read in its call, the host
+///   textures held by the job;
+/// - frame events (`crate::frame`) are a clock of their own, not tied to
+///   the present; frame statistics are not kept;
+/// - the swap chain, its back buffer index and its latency waits are ours
+///   alone, used under the presenter lock, never by the title;
+/// - a fence the title signals after the present moves only once the
+///   worker has run the signal, which is behind the present's job;
+/// - whatever must see the present done (a blocking fence wait, a suspend,
+///   the last release of a queue or fence) waits for the line
+///   (`crate::subq::flush`), which holds the present.
+pub(crate) fn present_async() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("LARP_PRESENT_ASYNC")
+            .ok()
+            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        let on = asked && crate::subq::on();
+        if asked && !on {
+            tracing::warn!("present: LARP_PRESENT_ASYNC=1 needs the submit worker (LARP_SUBMIT_WORKER); the present stays in the title's call");
+        }
+        tracing::info!(
+            on,
+            ahead = present_ahead(),
+            "perf: the title's present as a submit worker job (LARP_PRESENT_ASYNC, default on, =0 off; LARP_PRESENT_AHEAD presents in the line, default 1)"
+        );
+        on
+    })
+}
+
+/// `LARP_PRESENT_AHEAD`: how many of the title's presents may be in the
+/// worker's line when its present call returns (at least 1, default 1).
+fn present_ahead() -> u64 {
+    static AHEAD: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *AHEAD.get_or_init(|| {
+        std::env::var("LARP_PRESENT_AHEAD").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1).max(1)
+    })
+}
+
+/// The title's presents given to the worker and not yet run.
+static PRESENTS_IN_LINE: AtomicU64 = AtomicU64::new(0);
+/// Signalled when a present job has run (the title's wait for room).
+static PRESENT_DONE: (std::sync::Mutex<()>, std::sync::Condvar) = (std::sync::Mutex::new(()), std::sync::Condvar::new());
+/// Since the last frame-rate line: [0] present jobs run by the worker, [1]
+/// the title's present calls' microseconds (on its thread), [2] the
+/// worker's microseconds presenting, [3] title presents that waited for
+/// room in the line, [4] their microseconds waiting.
+static PRESENT_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// The frame-rate line's: the present's cost on the title's thread and, as
+/// a worker job, on the worker's.
+pub(crate) fn present_line(frames: f64) {
+    let s = PRESENT_STATS.each_ref().map(|s| s.swap(0, Ordering::Relaxed));
+    let ms = |v: u64| v as f64 / 1000.0 / frames;
+    if !present_async() {
+        tracing::info!("present: in the title's call; title side {:.3} ms per frame", ms(s[1]));
+        return;
+    }
+    tracing::info!(
+        "present: worker jobs per frame {:.2}; title side {:.3} ms per frame; worker side {:.3} ms per frame; \
+         title waits for room in the line per frame {:.2}, {:.3} ms; in the line now {}",
+        s[0] as f64 / frames,
+        ms(s[1]),
+        ms(s[2]),
+        s[3] as f64 / frames,
+        ms(s[4]),
+        PRESENTS_IN_LINE.load(Ordering::Relaxed),
+    );
+}
+
+/// What a present shows, read from the title's plane descriptions in its
+/// call: the base plane's resource and host side, the planes laid over it.
+struct Shown {
+    resource: This,
+    base: crate::resource::Made,
+    over: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+}
+
+fn shown_planes(all: &[Plane]) -> Option<Shown> {
+    let base = base_plane(all);
+    if base != 0 {
+        static ONCE: AtomicBool = AtomicBool::new(false);
+        if !ONCE.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                base,
+                planes = all.len(),
+                "present: the plane in the HDR10 colour space is the base, the others are laid over it (said once)"
+            );
+        }
+    }
+    let plane = all.get(base)?;
+    if plane.count == 0 || plane.resources.is_null() {
+        return None;
+    }
+    // SAFETY: the plane lists `count` resources.
+    let resource = unsafe { *plane.resources };
+    let made = crate::resource::host_side(resource)?;
+    // The planes other than the base, in their order, each by its first
+    // resource.
+    let over: Vec<_> = all
+        .iter()
+        .enumerate()
+        .filter(|&(i, plane)| i != base && plane.count > 0 && !plane.resources.is_null())
+        // SAFETY: each plane lists `count` resources.
+        .filter_map(|(_, plane)| crate::resource::host_copy(unsafe { *plane.resources }))
+        .collect();
+    Some(Shown { resource, base: made, over })
+}
+
+/// The present's host side: counts, captures, the host's Present and what
+/// runs after it. In the title's call, or as a submit worker job
+/// ([`present_async`]) with `called` the title's call time.
+fn present_shown(frame: u64, shown: Option<Shown>, reflex: u64, called: Option<std::time::Instant>) {
     if cfg!(feature = "diagnostics") && frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
         let (drawn, dispatched) = {
@@ -1156,49 +1664,27 @@ extern "system" fn present(
     if crate::capture::listed(frame) {
         crate::capture::dump_targets(frame);
     }
-    if planes > 0
-        // SAFETY: the title passes `planes` plane descriptions.
-        && let Some(plane) = unsafe { plane_parameters.as_ref() }
-        && plane.count > 0
-        && !plane.resources.is_null()
-        // SAFETY: the plane lists `count` resources.
-        && let resource = unsafe { *plane.resources }
-        && let Some((texture, _)) = crate::resource::host_side(resource)
+    if let Some(Shown { resource, base: (texture, _), over }) = shown
         && let Some(host) = crate::host::host()
     {
         #[cfg(feature = "diagnostics")]
         if crate::capture::listed(frame) {
             tracing::debug!(frame, resource = ?resource, layouts = ?texture.layouts(), "present: a captured frame's picture");
         }
-        // The planes after the first, each by its first resource.
-        let over: Vec<_> = (1..planes as usize)
-            // SAFETY: the title passes `planes` plane descriptions; each
-            // lists `count` resources.
-            .filter_map(|i| unsafe {
-                let plane = &*plane_parameters.add(i);
-                (plane.count > 0 && !plane.resources.is_null())
-                    .then(|| crate::resource::host_copy(*plane.resources))
-                    .flatten()
-            })
-            .collect();
-        let reflex = crate::reflex::present_begin();
-        let shown = host.present(&texture, &over, frame);
+        let reflex = crate::reflex::present_marks(reflex);
+        let shown = host.present(&texture, &over, frame, called);
         crate::reflex::present_end(reflex);
         #[cfg(feature = "diagnostics")]
         blinks(frame, resource, shown);
         #[cfg(not(feature = "diagnostics"))]
-        let _ = shown;
+        let _ = (shown, resource);
     }
     // Diagnostics: the pass recorder's frame, triggers and saves.
     #[cfg(feature = "diagnostics")]
     crate::passrec::presented(frame);
-    crate::ab::presented();
     if let Some(hook) = ON_PRESENT.get() {
         hook();
     }
-    // The profiler's frame: from present to present.
-    larp_tracy::frame_mark();
-    S_OK
 }
 /// Diagnostics: logs a presented frame that is black after one that was
 /// not, with what was presented and how many draws ran since.
@@ -1239,6 +1725,7 @@ fn blinks(frame: u64, resource: This, shown: Option<bool>) {
 /// warning on every exit. The submissions sent to the card are settled so
 /// the queue is idle, as a suspended one is; arguments are not read.
 extern "system" fn suspend(_: This) -> HRESULT {
+    crate::subq::flush();
     crate::host::settle_for_suspend();
     S_OK
 }
@@ -1264,9 +1751,9 @@ const METHODS: [(usize, *const ()); 16] = [
     (2, release as *const ()),
     (7, object::parent_device as *const ()), // 0x38
     (10, execute as *const ()),              // 0x50
-    (11, marker as *const ()),               // 0x58 set marker
-    (12, marker as *const ()),               // 0x60 begin event
-    (13, marker as *const ()),               // 0x68 end event
+    (11, set_marker as *const ()),           // 0x58 set marker
+    (12, begin_event as *const ()),          // 0x60 begin event
+    (13, end_event as *const ()),            // 0x68 end event
     (14, signal as *const ()),               // 0x70
     (15, wait as *const ()),                 // 0x78
     (16, timestamp_frequency as *const ()),  // 0x80
@@ -1281,16 +1768,24 @@ const METHODS: [(usize, *const ()); 16] = [
     (32, signal2_x as *const ()),            // 0x100
 ];
 
-/// Newer titles' queues have two more methods before Signal, which moved
-/// from 0x70 to 0x80: every slot from 0x70 on is two later (taken here as
-/// starting exactly at 0x70, the methods before it kept in place).
-/// Inferred from the title's calls: Signal 0x80 `(fence,
-/// value)`, timestamp frequency 0x90 (title+0x24841a6), suspend and resume
-/// 0xb8/0xc0, PresentX 0x100, the frame-token submission 0x118 `(count,
-/// lists, token, flags)` (title+0x24821dd).
+/// Newer titles' queues (`ID3D12CommandQueue`) have two more methods after
+/// `SetMarker` (11 / 0x58), `BeginEvent` (12 / 0x60), and `EndEvent`
+/// (13 / 0x68) and before `Signal`: slot 14 (0x70) = `InsertGpuMarker` and
+/// slot 15 (0x78) = `InsertTimingMarker`, so every slot from 0x70 (`>= 14`)
+/// on is two later (the methods before it kept in place). Inferred from the
+/// title's calls: `Signal` 0x80 `(fence, value)`, timestamp frequency 0x90
+/// (title+0x24841a6), suspend and resume 0xb8/0xc0, `PresentX` 0x100, the
+/// frame-token submission 0x118 `(count, lists, token, flags)`
+/// (title+0x24821dd).
 const fn newer_slot(slot: usize) -> usize {
     if slot >= 14 { slot + 2 } else { slot }
 }
+
+/// Methods only present in newer title command queue vtables (`0x70`/`0x78`).
+const NEWER_METHODS: [(usize, *const ()); 2] = [
+    (14, insert_gpu_marker as *const ()),
+    (15, insert_timing_marker as *const ()),
+];
 
 /// The table has the newer queues' length, 38 methods (to 0x128): a call of
 /// one we do not have is answered and said, not a jump past the table.
@@ -1300,6 +1795,11 @@ const fn queue_table(newer: bool) -> [*const (); 38] {
     while i < METHODS.len() {
         let (slot, method) = METHODS[i];
         f[if newer { newer_slot(slot) } else { slot }] = method;
+        i += 1;
+    }
+    let mut i = 0;
+    while newer && i < NEWER_METHODS.len() {
+        f[NEWER_METHODS[i].0] = NEWER_METHODS[i].1;
         i += 1;
     }
     f
@@ -1624,6 +2124,63 @@ mod tests {
         );
     }
 
+
+    const SRGB: u32 = 0; // DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+
+    fn plane(colour_space: u32, resource: &This) -> Plane {
+        Plane {
+            token: 0,
+            count: 1,
+            resources: resource,
+            _source: std::ptr::null(),
+            _placement: std::ptr::null(),
+            colour_space,
+            _rest: [0; 7],
+        }
+    }
+
+    #[test]
+    fn the_first_plane_is_the_base_in_sdr() {
+        let resource: This = std::ptr::null();
+        // The scene, then the interface: both sRGB.
+        assert_eq!(
+            base_plane(&[plane(SRGB, &resource), plane(SRGB, &resource)]),
+            0
+        );
+        assert_eq!(base_plane(&[plane(SRGB, &resource)]), 0);
+    }
+
+    #[test]
+    fn the_hdr10_scene_is_the_base_when_the_interface_comes_first() {
+        let resource: This = std::ptr::null();
+        let planes = [plane(SRGB, &resource), plane(HDR10_COLOUR_SPACE, &resource)];
+        assert_eq!(base_plane(&planes), 1);
+    }
+
+    #[test]
+    fn an_hdr10_scene_given_first_stays_the_base() {
+        let resource: This = std::ptr::null();
+        let planes = [plane(HDR10_COLOUR_SPACE, &resource), plane(SRGB, &resource)];
+        assert_eq!(base_plane(&planes), 0);
+        assert_eq!(base_plane(&[plane(HDR10_COLOUR_SPACE, &resource)]), 0);
+    }
+
+    #[test]
+    fn an_hdr10_plane_without_a_resource_is_not_the_base() {
+        let resource: This = std::ptr::null();
+        let mut empty = plane(HDR10_COLOUR_SPACE, &resource);
+        empty.count = 0;
+        assert_eq!(base_plane(&[plane(SRGB, &resource), empty]), 0);
+        let mut unlisted = plane(HDR10_COLOUR_SPACE, &resource);
+        unlisted.resources = std::ptr::null();
+        assert_eq!(base_plane(&[plane(SRGB, &resource), unlisted]), 0);
+    }
+
+    #[test]
+    fn no_plane_gives_the_first() {
+        assert_eq!(base_plane(&[]), 0);
+    }
+
     /// Suspend and resume answer where the title calls them in newer
     /// queues (0xb8, 0xc0), and are a success.
     #[test]
@@ -1632,5 +2189,395 @@ mod tests {
         assert_eq!(newer[0xb8 / 8], suspend as *const ());
         assert_eq!(newer[0xc0 / 8], resume as *const ());
         assert_eq!(resume(std::ptr::null_mut()), S_OK);
+    }
+
+    #[test]
+    fn old_and_newer_queue_marker_slots_match_title_layout() {
+        let older = queue_table(false);
+        assert_eq!(older[11], set_marker as *const ());
+        assert_eq!(older[12], begin_event as *const ());
+        assert_eq!(older[13], end_event as *const ());
+        assert_eq!(older[14], signal as *const ());
+        assert_eq!(older[15], wait as *const ());
+
+        let newer = queue_table(true);
+        assert_eq!(newer[11], set_marker as *const ());
+        assert_eq!(newer[12], begin_event as *const ());
+        assert_eq!(newer[13], end_event as *const ());
+        assert_eq!(newer[14], insert_gpu_marker as *const ());
+        assert_eq!(newer[15], insert_timing_marker as *const ());
+        assert_eq!(newer[16], signal as *const ());
+        assert_eq!(newer[17], wait as *const ());
+    }
+
+    #[test]
+    fn two_same_kind_queues_interleave_pix_begin_end_and_drop_safely() {
+        let desc = QueueDesc {
+            kind: 0,
+            priority: 0,
+            flags: 0,
+            nodes: 0,
+        };
+        let mut q1 = Queue {
+            object: Object::new(&FUNCTIONS),
+            kind: desc.kind,
+            desc,
+            held: Default::default(),
+            pix_owner: next_pix_owner(),
+            pix_active: AtomicBool::new(false),
+        };
+        let mut q2 = Queue {
+            object: Object::new(&FUNCTIONS),
+            kind: desc.kind,
+            desc,
+            held: Default::default(),
+            pix_owner: next_pix_owner(),
+            pix_active: AtomicBool::new(false),
+        };
+        assert_eq!(q1.kind, 0);
+        assert_eq!(q2.kind, 0);
+        assert_eq!(
+            crate::queues::for_kind(q1.kind),
+            crate::queues::for_kind(q2.kind)
+        );
+        assert_ne!(q1.pix_owner, q2.pix_owner);
+
+        let mut stack = crate::pix::QueueEventStack::default();
+        let emitted: std::cell::RefCell<Vec<&'static str>> = std::cell::RefCell::new(Vec::new());
+        let on_begin = |n: &str| {
+            emitted.borrow_mut().push(match n {
+                "Frame" => "B:Frame",
+                "Compute" => "B:Compute",
+                "Shadows" => "B:Shadows",
+                _ => unreachable!(),
+            });
+        };
+        let on_end = || emitted.borrow_mut().push("E");
+
+        q1.record_pix_begin(|owner| stack.begin(owner, "Frame", on_begin));
+        q2.record_pix_begin(|owner| stack.begin(owner, "Compute", on_begin));
+        q1.record_pix_begin(|owner| stack.begin(owner, "Shadows", on_begin));
+        assert!(q1.pix_active.load(Ordering::Acquire));
+        assert!(q2.pix_active.load(Ordering::Acquire));
+
+        q2.record_pix_end(|owner| {
+            assert!(stack.end(owner, on_begin, on_end));
+        });
+        assert_eq!(
+            *emitted.borrow(),
+            vec!["B:Frame", "B:Compute", "B:Shadows", "E", "E", "B:Shadows"]
+        );
+        assert_eq!(stack.depth(), 2);
+
+        q2.record_pix_begin(|owner| stack.begin(owner, "Compute", on_begin));
+        assert_eq!(stack.depth(), 3);
+        let mut closed_q1 = 0;
+        q1.drop_pix_owner(|owner, _| {
+            closed_q1 = stack.drop_owner(owner, on_begin, on_end);
+        });
+        assert_eq!(closed_q1, 2);
+        assert_eq!(stack.depth(), 1);
+
+        let mut closed_q2 = 0;
+        q2.drop_pix_owner(|owner, _| {
+            closed_q2 = stack.drop_owner(
+                owner,
+                |_| unreachable!("no remaining scopes after q2 drops"),
+                on_end,
+            );
+        });
+        assert_eq!(closed_q2, 1);
+        assert_eq!(stack.depth(), 0);
+
+        let log = emitted.borrow();
+        let begins = log.iter().filter(|op| op.starts_with("B:")).count();
+        let ends = log.iter().filter(|op| **op == "E").count();
+        assert_eq!(begins, ends);
+    }
+
+    #[test]
+    fn same_kind_queues_track_overflow_begin_end_and_drop_without_corrupting_peer_scopes() {
+        let desc = QueueDesc {
+            kind: 0,
+            priority: 0,
+            flags: 0,
+            nodes: 0,
+        };
+        let mut q1 = Queue {
+            object: Object::new(&FUNCTIONS),
+            kind: desc.kind,
+            desc,
+            held: Default::default(),
+            pix_owner: next_pix_owner(),
+            pix_active: AtomicBool::new(false),
+        };
+        let mut q2 = Queue {
+            object: Object::new(&FUNCTIONS),
+            kind: desc.kind,
+            desc,
+            held: Default::default(),
+            pix_owner: next_pix_owner(),
+            pix_active: AtomicBool::new(false),
+        };
+        assert_eq!(q1.kind, 0);
+        assert_eq!(q2.kind, 0);
+        assert_eq!(
+            crate::queues::for_kind(q1.kind),
+            crate::queues::for_kind(q2.kind)
+        );
+        assert_ne!(q1.pix_owner, q2.pix_owner);
+
+        let mut stack = crate::pix::QueueEventStack::default();
+        let host_begins = std::cell::Cell::new(0usize);
+        let host_ends = std::cell::Cell::new(0usize);
+        let on_begin = |_: &str| host_begins.set(host_begins.get() + 1);
+        let on_end = || host_ends.set(host_ends.get() + 1);
+
+        // q1 fills the shared host queue stack to MAX_QUEUE_EVENT_DEPTH (1024).
+        for i in 0..crate::pix::MAX_QUEUE_EVENT_DEPTH {
+            let name = format!("q1-{i}");
+            q1.record_pix_begin(|owner| {
+                let out = stack.begin(owner, &name, on_begin);
+                assert_eq!(out, crate::pix::BeginOutcome::Pushed);
+                out
+            });
+        }
+        assert!(q1.pix_active.load(Ordering::Acquire));
+        assert!(!q2.pix_active.load(Ordering::Acquire));
+        assert_eq!(stack.depth(), crate::pix::MAX_QUEUE_EVENT_DEPTH);
+        assert_eq!(stack.top(), Some((q1.pix_owner, "q1-1023")));
+        assert_eq!(host_begins.get(), crate::pix::MAX_QUEUE_EVENT_DEPTH);
+        assert_eq!(host_ends.get(), 0);
+
+        // Single-owner overflow through q1's queue forwarding path: 1025th begin
+        // is absorbed and its matching end leaves all 1024 q1 scopes intact.
+        q1.record_pix_begin(|owner| {
+            let out = stack.begin(owner, "q1-overflow", on_begin);
+            assert_eq!(out, crate::pix::BeginOutcome::Overflowed);
+            out
+        });
+        assert_eq!(stack.overflow_count(q1.pix_owner), 1);
+        assert_eq!(host_begins.get(), crate::pix::MAX_QUEUE_EVENT_DEPTH);
+        q1.record_pix_end(|owner| {
+            assert!(stack.end(owner, on_begin, on_end));
+        });
+        assert_eq!(stack.overflow_count(q1.pix_owner), 0);
+        assert_eq!(stack.depth(), crate::pix::MAX_QUEUE_EVENT_DEPTH);
+        assert_eq!(stack.top(), Some((q1.pix_owner, "q1-1023")));
+        assert_eq!(host_ends.get(), 0);
+
+        // Cross-owner overflow: q2 (with 0 tracked scopes!) calls BeginEvent while
+        // q1 holds all 1024 slots. q2 becomes pix_active so its EndEvent / Drop
+        // consumes q2's overflow without touching q1 or emitting host EndEvent.
+        q2.record_pix_begin(|owner| {
+            let out = stack.begin(owner, "q2-overflow-1", on_begin);
+            assert_eq!(out, crate::pix::BeginOutcome::Overflowed);
+            out
+        });
+        assert!(q2.pix_active.load(Ordering::Acquire));
+        assert_eq!(stack.overflow_count(q2.pix_owner), 1);
+        assert_eq!(host_begins.get(), crate::pix::MAX_QUEUE_EVENT_DEPTH);
+
+        q2.record_pix_end(|owner| {
+            assert!(stack.end(owner, on_begin, on_end));
+        });
+        assert_eq!(stack.overflow_count(q2.pix_owner), 0);
+        assert_eq!(stack.overflow_owners(), 0);
+        assert_eq!(stack.depth(), crate::pix::MAX_QUEUE_EVENT_DEPTH);
+        assert_eq!(stack.top(), Some((q1.pix_owner, "q1-1023")));
+        assert_eq!(host_ends.get(), 0);
+
+        // q2 overflows again and drops before calling EndEvent: drop_owner clears
+        // q2's overflow count cleanly while leaving q1's 1024 scopes untouched.
+        for _ in 0..2 {
+            q2.record_pix_begin(|owner| {
+                let out = stack.begin(owner, "q2-overflow-leaked", on_begin);
+                assert_eq!(out, crate::pix::BeginOutcome::Overflowed);
+                out
+            });
+        }
+        assert_eq!(stack.overflow_count(q2.pix_owner), 2);
+        let mut closed_q2 = usize::MAX;
+        q2.drop_pix_owner(|owner, _| {
+            closed_q2 = stack.drop_owner(owner, on_begin, on_end);
+        });
+        assert_eq!(closed_q2, 0);
+        assert!(!q2.pix_active.load(Ordering::Acquire));
+        assert_eq!(stack.overflow_count(q2.pix_owner), 0);
+        assert_eq!(stack.overflow_owners(), 0);
+        assert_eq!(stack.depth(), crate::pix::MAX_QUEUE_EVENT_DEPTH);
+        assert_eq!(stack.top(), Some((q1.pix_owner, "q1-1023")));
+        assert_eq!(host_ends.get(), 0);
+
+        // Dropping q1 closes all 1024 tracked scopes and balances host begins/ends.
+        let mut closed_q1 = 0;
+        q1.drop_pix_owner(|owner, _| {
+            closed_q1 = stack.drop_owner(owner, on_begin, on_end);
+        });
+        assert_eq!(closed_q1, crate::pix::MAX_QUEUE_EVENT_DEPTH);
+        assert_eq!(stack.depth(), 0);
+        assert_eq!(host_begins.get(), crate::pix::MAX_QUEUE_EVENT_DEPTH);
+        assert_eq!(host_ends.get(), crate::pix::MAX_QUEUE_EVENT_DEPTH);
+    }
+
+    #[test]
+    fn dropping_pix_active_queue_without_host_never_initializes_d3d12() {
+        let empty: std::sync::OnceLock<Option<crate::host::Host>> = std::sync::OnceLock::new();
+        let desc = QueueDesc {
+            kind: 0,
+            priority: 0,
+            flags: 0,
+            nodes: 0,
+        };
+        let mut q = Queue {
+            object: Object::new(&FUNCTIONS),
+            kind: desc.kind,
+            desc,
+            held: Default::default(),
+            pix_owner: next_pix_owner(),
+            pix_active: AtomicBool::new(true),
+        };
+        q.drop_pix_with_cell(&empty);
+        assert!(empty.get().is_none());
+        assert!(!q.pix_active.load(std::sync::atomic::Ordering::Relaxed));
+        drop(q);
+    }
+
+    #[test]
+    fn held_pix_drains_in_strict_order_behind_fence_waits_and_signals() {
+        use crate::pix::{DecodedMarker, EventKind, MarkerColor};
+
+        let make_fence = |initial: u64| -> This {
+            let mut out: This = std::ptr::null();
+            assert_eq!(
+                crate::fence::create(
+                    std::ptr::null(),
+                    initial,
+                    0,
+                    &crate::fence::FENCE_IIDS[0],
+                    &mut out,
+                ),
+                S_OK
+            );
+            out
+        };
+        let release_com = |obj: This| {
+            let rel: extern "system" fn(This) -> u32 =
+                unsafe { std::mem::transmute(*(*obj).table().add(2)) };
+            rel(obj);
+        };
+
+        let desc = QueueDesc {
+            kind: 0,
+            priority: 0,
+            flags: 0,
+            nodes: 0,
+        };
+        let mut q: This = std::ptr::null();
+        assert_eq!(
+            create(std::ptr::null(), &raw const desc, &QUEUE_IIDS[0], &mut q),
+            S_OK
+        );
+        let gate1 = make_fence(0);
+        let gate2 = make_fence(0);
+        let progress = make_fence(0);
+
+        let mk = |kind: EventKind, name: &str| DecodedMarker {
+            kind,
+            name: name.to_owned(),
+            color: MarkerColor::None,
+            timestamp: 0,
+        };
+
+        // Queue stands at `gate1 == 1`; subsequent PIX ops and signals queue in `held`.
+        assert_eq!(wait(q, gate1, 1), S_OK);
+        apply_pix_marker_with(q, mk(EventKind::BeginEvent, "Frame"), true, |_, _| {
+            panic!("must be held behind gate1");
+        });
+        assert_eq!(signal(q, progress, 10), S_OK);
+        apply_pix_marker_with(q, mk(EventKind::SetMarker, "AfterTen"), true, |_, _| {
+            panic!("must be held behind gate1");
+        });
+        assert_eq!(wait(q, gate2, 2), S_OK);
+        apply_pix_marker_with(q, DecodedMarker::end_event(), true, |_, _| {
+            panic!("must be held behind gate2");
+        });
+        assert_eq!(signal(q, progress, 20), S_OK);
+
+        let mut drained: Vec<(PixOp, u64)> = Vec::new();
+        {
+            let mut guard = releasing(Releaser::Fence);
+
+            // While gate1 is still 0, nothing drains.
+            drain_held_with(false, &mut guard, |_, op| {
+                drained.push((op, crate::fence::value(progress)));
+            });
+            assert!(drained.is_empty());
+            assert_eq!(crate::fence::value(progress), 0);
+
+            // Satisfy gate1 -> drains BeginEvent("Frame") (progress==0), Signal(10),
+            // SetMarker("AfterTen") (progress==10), then stops at gate2 == 2.
+            crate::fence::set(gate1, 1);
+            drain_held_with(false, &mut guard, |_, op| {
+                drained.push((op, crate::fence::value(progress)));
+            });
+            assert_eq!(
+                drained,
+                vec![
+                    (PixOp::BeginEvent("Frame".to_owned()), 0),
+                    (PixOp::SetMarker("AfterTen".to_owned()), 10),
+                ]
+            );
+            assert_eq!(crate::fence::value(progress), 10);
+
+            // Satisfy gate2 -> drains EndEvent (progress==10), then Signal(20),
+            // leaving the queue empty and off WAITING.
+            crate::fence::set(gate2, 2);
+            drain_held_with(false, &mut guard, |_, op| {
+                drained.push((op, crate::fence::value(progress)));
+            });
+        }
+
+        assert_eq!(
+            drained,
+            vec![
+                (PixOp::BeginEvent("Frame".to_owned()), 0),
+                (PixOp::SetMarker("AfterTen".to_owned()), 10),
+                (PixOp::EndEvent, 10),
+            ]
+        );
+        assert_eq!(crate::fence::value(progress), 20);
+        assert!(!lock(&WAITING).contains(&(q as usize)));
+
+        release_com(q);
+        release_com(gate1);
+        release_com(gate2);
+        release_com(progress);
+    }
+
+    /// Suspend returns only once what was sent to the card has landed: with
+    /// a flight being landed, it waits for the landing to end.
+    #[test]
+    #[ignore = "requires a D3D12 adapter"]
+    fn suspend_returns_once_the_flights_in_the_air_have_landed() {
+        use std::time::{Duration, Instant};
+        const LANDING: Duration = Duration::from_millis(150);
+        crate::host::host().expect("a D3D12 device");
+        assert!(crate::host::late(), "flights are settled only with late submission (LARP_GPU_TIMING unset)");
+        crate::host::set_line_landing(true);
+        let landed = std::thread::spawn(|| {
+            std::thread::sleep(LANDING);
+            crate::host::set_line_landing(false);
+        });
+        let asked = Instant::now();
+        assert_eq!(suspend(std::ptr::null_mut()), S_OK);
+        assert!(asked.elapsed() >= LANDING, "suspend returned while a flight was still landing");
+        landed.join().unwrap();
+        // Nothing in the air: it does not wait (a wait with nothing to land
+        // would never end, so a loose bound tells; a tight one could fail
+        // on a busy machine).
+        let asked = Instant::now();
+        assert_eq!(suspend(std::ptr::null_mut()), S_OK);
+        assert!(asked.elapsed() < Duration::from_secs(2));
     }
 }

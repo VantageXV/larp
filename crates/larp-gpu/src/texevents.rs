@@ -561,6 +561,11 @@ impl Hosted {
         self.made
             .get_or_init(|| {
                 let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
+                let _made = crate::framewaits::made_in_frame(match by {
+                    Maker::Thread => crate::framewaits::Made::TextureByThread,
+                    Maker::Drain => crate::framewaits::Made::TextureByDrain,
+                    Maker::Slot => crate::framewaits::Made::TextureBySlot,
+                });
                 let host = crate::host::host()?;
                 let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
                     NOT_MADE.fetch_add(1, Relaxed);

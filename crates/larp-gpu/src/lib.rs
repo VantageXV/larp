@@ -16,7 +16,9 @@
 //! `present` (swap chain).
 
 mod submitzones;
+mod subq;
 pub mod framewaits;
+pub use framewaits::on_inside_report;
 mod framelog;
 #[cfg(feature = "aftermath")]
 mod aftermath;
@@ -28,11 +30,16 @@ mod byteviews;
 mod pix;
 mod gpumarks;
 mod made;
+mod copyahead;
+mod suballoc;
+mod prestage;
+mod heapahead;
 mod heaps;
 mod sparse;
 pub mod cardmem;
 mod hostmem;
 mod poolheap;
+mod ownedslab;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -102,6 +109,7 @@ mod queues;
 mod record_stats;
 pub mod reflex;
 pub mod regions;
+mod residency;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
@@ -138,7 +146,7 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, on_wine, set_borderless};
+pub use host::{alt_enter, on_alt_enter, on_every_report, on_failure, on_frame_thread, on_report, on_wine, set_borderless};
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;

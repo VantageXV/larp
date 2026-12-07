@@ -32,7 +32,8 @@
 #
 # Defaults (override in the env): WIDE=1 MUTE=1 LARP_CARD_TIMES=phases (timestamps at render phases only, <0.5 ms;
 #   LARP_CARD_TIMES=1 for the full per-pipeline detail, ~12 ms/frame of its own) CONSOLE=series-x (gtapc.sh's),
-#   input script INPUT_SCRIPT=runtime/larp/press-a-boot.txt (copied into testdata; one A at 12 s script time: Continue on the menu),
+#   input script INPUT_SCRIPT=runtime/larp/press-a-boot.txt (copied into testdata; A from 12 s script time every 4 s until the world:
+#   the sign-in screen and Continue, however late they come up), MENU_TIMEOUT=150 (s after the hold ends with no world: stop),
 #   STOP=420 HARD=1800 WORLD_TIMEOUT=1200 (s after launch; a first boot of a build can hold the menu for minutes making pipelines) SHOT_EVERY=30 SHOT_WIDTH=1280,
 #   ANALYZE=1 (run analyze.py through nix-shell afterwards).
 # Rules: one boot at a time (a lock refuses a second), never run with precompile fill
@@ -62,7 +63,7 @@ if [ -n "${VICTORY_PRECOMPILE:-}" ] || [ "${PRECOMPILE:-0}" != 0 ]; then
   echo "gtapc-bench: precompile fill is not allowed in test boots" >&2; exit 2
 fi
 
-STOP=${STOP:-420} HARD=${HARD:-1800} WORLD_TIMEOUT=${WORLD_TIMEOUT:-1200}
+STOP=${STOP:-420} HARD=${HARD:-1800} WORLD_TIMEOUT=${WORLD_TIMEOUT:-1200} MENU_TIMEOUT=${MENU_TIMEOUT:-150}
 SHOT_EVERY=${SHOT_EVERY:-30} SHOT_WIDTH=${SHOT_WIDTH:-1280}
 WORLD_RE=${WORLD_RE:-world starts}
 SAVES_SRC=${SAVES_SRC:-$G/runtime/vicetay/data/saves-aside/test-segments}
@@ -167,13 +168,37 @@ shooter() {
 }
 shooter 9>&- & SHOOTER=$!
 
+# Bursts: BURST_SECS (1) s of the window, lossless at 60 fps, at each of BURST_AT (s since world start,
+# comma-separated; default 330 = boat gameplay; BURST_AT= turns them off), into bursts/<s>.mkv; analyze.py's
+# flicker check (linux/bench/flicker.py) counts A→B→A pixels per 128-px column (the 32:9 4096-px seam).
+burster() {
+  local X W world="" t
+  X=$(ls -d /nix/store/*-xwininfo-*/bin/xwininfo 2>/dev/null | head -1)
+  [ -n "$X" ] && [ -n "${BURST_AT-330}" ] || return 0
+  mkdir -p "$RUN/bursts"
+  while [ -z "$world" ]; do [ -s "$RUN/world.txt" ] && world=$(cat "$RUN/world.txt") || sleep 2; done
+  local list="${BURST_AT-330}"
+  for t in ${list//,/ }; do
+    local wait; wait=$(awk -v w="$world" -v t="$t" -v now="$(date +%s.%N)" 'BEGIN{d=w+t-now; printf "%.3f", (d>0?d:0)}')
+    sleep "$wait"
+    W=$("$X" -root -tree -display :0 2>/dev/null | grep 'larp ' | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+x[0-9]+\+/) { split($i, g, /[x+]/); print g[1] * g[2], $1; break } }' | sort -rn | awk 'NR==1{print $2}' || true)
+    [ -n "$W" ] || continue
+    ffmpeg -hide_banner -loglevel error -y -f x11grab -framerate 60 -window_id "$W" -i :0 -t "${BURST_SECS:-1}" \
+      -c:v ffv1 "$RUN/bursts/$(printf '%04d' "$t").mkv" 2>/dev/null && ev "burst $t"
+  done
+}
+burster 9>&- & BURSTER=$!
+
 finish() {
   kill "$SHOOTER" 2>/dev/null || true; wait "$SHOOTER" 2>/dev/null || true
+  kill "$BURSTER" 2>/dev/null || true; wait "$BURSTER" 2>/dev/null || true
   [ -x "$REPO/linux/bg-windows.sh" ] && { "$REPO/linux/bg-windows.sh" unload >/dev/null 2>&1 || true; }
   for m in "${MONS[@]}"; do kill "$m" 2>/dev/null || true; wait "$m" 2>/dev/null || true; done
   if systemctl --user is-active --quiet "$UNIT"; then ev "stop ($1)"; systemctl --user stop "$UNIT" || true; else ev "ended ($1)"; fi
   if [ -L "$RUN/play.log" ]; then rm "$RUN/play.log"; cp "$TEST/play.log" "$RUN/play.log"; fi
   for f in frames.csv frames.csv.gpu.csv; do [ -f "$TEST/$f" ] && cp "$TEST/$f" "$RUN/$f"; done
+  # The crash log (unhandled exceptions, host aborts with the pipelines being made): the next run's data replaces it.
+  for f in "$TEST"/data/*/crashes.log; do [ -f "$f" ] && cp "$f" "$RUN/crashes.log"; done
   echo "drawn-pipelines.txt after: $(stat -c '%y %s' "$DRAWN" 2>/dev/null || echo absent)" >> "$RUN/env.txt"
 }
 trap 'finish interrupted; exit 130' INT TERM
@@ -184,6 +209,21 @@ WORLD=""
 deadline=$(awk -v l="$LAUNCH" -v t="$WORLD_TIMEOUT" 'BEGIN{printf "%d", l+t}')
 while [ -z "$WORLD" ] && running && [ "$(date +%s)" -lt "$deadline" ]; do
   line=$(sed 's/\x1b\[[0-9;]*m//g' "$RUN/play.log" 2>/dev/null | grep -m1 -E "$WORLD_RE" || true)
+  if [ -z "$line" ] && [ -z "${INPUT_AT:-}" ] && sed 's/\x1b\[[0-9;]*m//g' "$RUN/play.log" 2>/dev/null | grep -q "the title gets its input"; then
+    # The prewarm's hold is over: the menus run, and the script presses A every few seconds until the
+    # world; a load that has not begun MENU_TIMEOUT s later is a stuck menu, not a slow build.
+    INPUT_AT=$(date +%s); ev "input released"
+    m=$((INPUT_AT + MENU_TIMEOUT)); [ "$m" -lt "$deadline" ] && deadline=$m
+  fi
+  if [ -z "$line" ] && [ -z "${INPUT_AT:-}" ]; then
+    # A cold translate holds the menu for half an hour: while the hold still logs its progress
+    # (every 30 s, "the hold's progress"), WORLD_TIMEOUT waits on; HARD (the unit's RuntimeMaxSec) still ends it.
+    last=$(sed 's/\x1b\[[0-9;]*m//g' "$RUN/play.log" 2>/dev/null | { grep "the hold's progress" || true; } | tail -n 1 | cut -d' ' -f1 || true)
+    if [ -n "$last" ]; then
+      t=$(date -d "$last" +%s 2>/dev/null || echo 0); m=$((t + 90))
+      [ "$m" -gt "$deadline" ] && deadline=$m
+    fi
+  fi
   if [ -n "$line" ]; then
     WORLD=$(date -d "$(echo "$line" | cut -d' ' -f1)" +%s.%N 2>/dev/null || date +%s.%N)
     echo "$WORLD" > "$RUN/world.txt"; ev "world $line"
@@ -196,7 +236,7 @@ done
 if [ -n "$WORLD" ]; then
   end=$(awk -v w="$WORLD" -v s="$STOP" 'BEGIN{printf "%d", w+s}'); why="world+$STOP"
 else
-  end=$(awk -v l="$LAUNCH" 'BEGIN{printf "%d", l}'); why="no world line by ${WORLD_TIMEOUT}s"
+  end=$(awk -v l="$LAUNCH" 'BEGIN{printf "%d", l}'); why="no world line (by ${WORLD_TIMEOUT}s, or ${MENU_TIMEOUT}s after the input was released)"
   running && echo "gtapc-bench: no '$WORLD_RE' line within ${WORLD_TIMEOUT}s; stopping" >&2
 fi
 while running && [ "$(date +%s)" -lt "$end" ]; do sleep 2; done

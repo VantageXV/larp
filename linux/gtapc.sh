@@ -59,6 +59,9 @@ export LARP_FENCE_ON_CARD=${LARP_FENCE_ON_CARD:-1}
 # larp #1219 translates every listed shader one at a time before the pipelines are queued: +9 s warm, ~5 min on a
 # cold shader cache (u1/u2-upd5), no fps change. Off by default; LARP_SHADER_PRELOAD=1 turns it on.
 export LARP_SHADER_PRELOAD=${LARP_SHADER_PRELOAD:-0}
+# A freeze ends 30 s later in the title's own watchdog (write to 0 at +0x2215c35 or +0x23cf683): every thread's
+# stack is printed at that write (costs nothing until then), so the stuck title thread is named in play.log.
+export LARP_STACKS_AT_KILL=${LARP_STACKS_AT_KILL:-1}
 # FOV=1.2 or FOV=+20% (LARP_FOV): the cameras' vertical field of view times this, fixed for the run (the F10
 # row is then locked). Unset (default): settings.ini's fov, stock unless changed live in F10 > Picture > Field of view.
 if [ -n "${FOV:-}" ]; then export LARP_FOV=$FOV; fi
@@ -85,6 +88,10 @@ export LARP_WINDOW_RECT=${LARP_WINDOW_RECT-2560,0,2560,1440}
 [ -n "$LARP_WINDOW_RECT" ] || unset LARP_WINDOW_RECT
 
 # DualSense: native HID (no SDL3.dll beside larp.exe, or SDL takes the pad without triggers or lightbar).
+# Ultimate edition: its extra content is a licence over data the package already holds, so every
+# add-on (durable) licence the title asks about is answered as owned. LARP_OWNED_ADDONS=none: none;
+# or a comma-separated list of store ids. play.log names each id asked ("store: the title asks").
+export LARP_OWNED_ADDONS=${LARP_OWNED_ADDONS:-all}
 export LARP_DS_TRIGGERS=${LARP_DS_TRIGGERS:-1}
 export LARP_PROMPTS=${LARP_PROMPTS:-playstation}
 export LARP_CONTROLS=${LARP_CONTROLS:-auto}

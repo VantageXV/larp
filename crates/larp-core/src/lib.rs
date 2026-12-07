@@ -5,11 +5,13 @@
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
 //! * [`display`]: a display wider than 16:9 (`LARP_DISPLAY_WIDE`).
+//! * [`ordered`]: a line of work run in order by one thread, with flushes.
 
 pub mod config;
 pub mod display;
 pub mod i18n;
 pub mod logging;
+pub mod ordered;
 pub mod pad;
 pub mod policy;
 pub mod switch;

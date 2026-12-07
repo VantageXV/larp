@@ -180,6 +180,81 @@ fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
     Some((heap, heap.index(handle)?))
 }
 
+/// Makes the host descriptors for `count` contiguous slots starting at `dst`
+/// (each `step` bytes), resolving the shader-visible heap and its host heap
+/// once instead of once per slot.
+fn mirror_range(dst: u64, count: u32, step: u64, by: host::By) {
+    if count == 0 {
+        return;
+    }
+    // SAFETY: null, or a list published for the run.
+    let Some(heaps) =
+        (unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() })
+    else {
+        return;
+    };
+    let last = dst.saturating_add(u64::from(count - 1).saturating_mul(step));
+    let Some(&(start, end, at)) = heaps
+        .iter()
+        .find(|&&(start, end, _)| start <= last && dst < end)
+    else {
+        return;
+    };
+    if dst < start {
+        // Range starts below this shader-visible heap and runs into it: fall back
+        // to per-slot mirroring to match main's slot-by-slot loop identically.
+        for i in 0..u64::from(count) {
+            mirror(dst + i * step, by);
+        }
+        return;
+    }
+    // SAFETY: a heap is in the list until it is dropped, and the title
+    // writes no descriptor into a heap it is releasing ([`SHADER_HEAPS_READ`]).
+    let heap = unsafe { &*(at as *const Heap) };
+    let Some(first_index) = heap.index(dst) else {
+        for i in 0..u64::from(count) {
+            mirror(dst + i * step, by);
+        }
+        return;
+    };
+    let expected_step = u64::from(increment(heap.desc.kind).unwrap_or(0));
+    if expected_step != step
+        || last >= end
+        || u64::from(first_index) + u64::from(count) > u64::from(heap.desc.count)
+    {
+        for i in 0..u64::from(count) {
+            mirror(dst + i * step, by);
+        }
+        return;
+    }
+    if let Some(host) = heap.host.get() {
+        if let Some(host) = host {
+            for i in 0..count {
+                host.mirror_by(first_index + i, dst + u64::from(i) * step, by);
+            }
+        }
+        return;
+    }
+    let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+    match heap.host.get() {
+        None => pending.extend(first_index..first_index + count),
+        Some(host) => {
+            drop(pending);
+            if let Some(host) = host {
+                for i in 0..count {
+                    host.mirror_by(first_index + i, dst + u64::from(i) * step, by);
+                }
+            }
+        }
+    }
+}
+
+/// Makes the host slot at `handle` as a draw that reads it would
+/// (`crate::heapahead`: a buffer view the title wrote, made ahead).
+pub(crate) fn mirror_for_draw(handle: u64) {
+    mirror(handle, host::By::Draw);
+}
+
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap.
 fn mirror(handle: u64, by: host::By) {
@@ -325,6 +400,12 @@ impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         shader_heaps_change(|heaps| heaps.retain(|&(_, _, h)| h != at));
+        // Both caches are keyed by the HostHeap's address, which a later
+        // Box<Heap> may reuse. Drop them before this heap's fields go.
+        if let Some(Some(host)) = self.host.get() {
+            crate::draw::forget_heap(host);
+            crate::memory::forget_heap(host);
+        }
     }
 }
 
@@ -566,7 +647,7 @@ struct Views {
     shapes: usize,
 }
 
-static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
+static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     list: Paged::new(),
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
@@ -733,7 +814,7 @@ fn shape_number(shape: Shape) -> Option<u32> {
             #[cfg(feature = "diagnostics")]
             had(2);
             match VIEWS
-                .lock()
+                .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .shape(shape, h)
             {
@@ -1066,7 +1147,13 @@ fn words_for(view: View) -> [u32; 2] {
         }
         _ => {}
     }
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
+    {
+        let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(&i) = views.index.get(&view) {
+            return [i, views.list[i as usize].1];
+        }
+    }
+    VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(view)
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -1080,7 +1167,7 @@ fn words_for(view: View) -> [u32; 2] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
     let each = size_of::<(View, u32)>() as u64;
     let shape = size_of::<Shape>() as u64;
     let (mut constants, mut placed) = (0, 0);
@@ -1277,8 +1364,48 @@ pub(crate) fn make_waiting() {
 }
 
 fn record(handle: u64, view: View) {
+    copy_ahead(&view);
     if write_record(handle, view) {
         mirror(handle, host::By::Write);
+    }
+}
+
+/// The title memory a buffer view reads, as its host slot's making asks
+/// for its copy (`host::make`), handed to `crate::copyahead`: the copy's
+/// buffer is made ahead of that first use.
+fn copy_ahead(view: &View) {
+    const BUFFER: u32 = 1;
+    match view {
+        &View::Constant(address, size) => crate::copyahead::asked(address, || Some((address, u64::from(size)))),
+        View::Shader(r, Some(_)) | View::Unordered(r, _, Some(_)) if *r != 0 => {
+            if let Some((data, len)) = crate::resource::buffer_bytes(*r as This) {
+                crate::copyahead::asked(data as u64, || Some((data as u64, len)));
+            }
+        }
+        // (The extent, which reads the table, only for the first write
+        // of a page in the window.)
+        View::Placed(_, resource, desc) if resource[0] == BUFFER => {
+            let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            crate::copyahead::asked(base, || host::buffer_extent(view));
+        }
+        _ => {}
+    }
+}
+
+/// The title memory a buffer shader or unordered view reads, as its host
+/// slot's making asks for its copy (`host::make`: `buffer_srv` and
+/// `buffer_uav` of the buffer's bytes, the extent of a placed buffer's
+/// view); none for any other view (constant views are asked for by the
+/// table's own path). For `crate::prestage`: the copy made there first.
+pub(crate) fn copy_range(view: &View) -> Option<(u64, u64)> {
+    const BUFFER: u32 = 1;
+    match view {
+        View::Shader(r, Some(_)) | View::Unordered(r, _, Some(_)) if *r != 0 => {
+            let (data, len) = crate::resource::buffer_bytes(*r as This)?;
+            Some((data as u64, len))
+        }
+        View::Placed(_, resource, _) if resource[0] == BUFFER => host::buffer_extent(view),
+        _ => None,
     }
 }
 
@@ -1373,6 +1500,15 @@ pub(crate) fn writing(handle: u64) -> Writing {
     Writing(stripe)
 }
 
+/// Spin iterations in [`read_record`] before sleeping 1 ms.
+///
+/// 32 spins (~1 µs) caused command-list recording threads to hit 1 ms sleeps
+/// on ordinary, unpreempted writes to other slots in the same stripe, producing
+/// periodic 50–100 ms frame-time spikes on Windows (first measured in #923).
+/// 2048 spins (~tens of µs) lets normal writers finish without sleeping while
+/// still backing off to 1 ms when a writer is genuinely preempted.
+const READ_SPINS: u32 = 2048;
+
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
@@ -1383,7 +1519,7 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     use std::{hint::spin_loop, thread::sleep};
     use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
-    let mut spins_left = 32u32;
+    let mut spins_left = READ_SPINS;
     #[cfg(feature = "diagnostics")]
     let mut again = false;
     loop {
@@ -1519,7 +1655,7 @@ pub(crate) fn forget(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
-    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
@@ -1555,7 +1691,7 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
-            let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
             let (view, current) = views.list.get(i as usize)?;
             (*current == generation).then(|| view.clone())
         }
@@ -1823,6 +1959,7 @@ fn placed_record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
+    copy_ahead(&view);
     let host = view.clone();
     let [i, generation] = words_for(view);
     let carried = stage::carry(&host, i, generation);
@@ -1861,25 +1998,24 @@ pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], 
 pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
     let _zone = larp_tracy::zone_fine!("views: the title copies views");
     let step = u64::from(increment(kind).unwrap_or(0));
+    if count == 0 || step == 0 || dst == 0 || src == 0 {
+        return;
+    }
     let len = u64::from(count) * step;
-    if dst != 0 && src != 0 {
-        // Slot by slot, each write counted in its stripe ([`writing`]); from
-        // the last slot back where the destination overlaps the source past
-        // its start, as a copy of the whole range would.
-        let back = dst > src && dst < src + len;
-        for k in 0..u64::from(count) {
-            let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
-            let _writing = writing(dst + at);
-            // SAFETY: both ranges are descriptor slots the title owns.
-            unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
-        }
-        for i in 0..u64::from(count) {
-            mirror(dst + i * step, host::By::Write);
-        }
-        // The only writes into the title's persistent tables.
-        if kind == VIEWS_KIND {
-            crate::tablefill::written(dst, len);
-        }
+    // Slot by slot, each write counted in its stripe ([`writing`]); from
+    // the last slot back where the destination overlaps the source past
+    // its start, as a copy of the whole range would.
+    let back = dst > src && dst < src + len;
+    for k in 0..u64::from(count) {
+        let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
+        let _writing = writing(dst + at);
+        // SAFETY: both ranges are descriptor slots the title owns.
+        unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
+    }
+    mirror_range(dst, count, step, host::By::Write);
+    // The only writes into the title's persistent tables.
+    if kind == VIEWS_KIND {
+        crate::tablefill::written(dst, len);
     }
 }
 
@@ -1900,32 +2036,25 @@ pub(crate) extern "system" fn copy(
     let Some(step) = increment(kind) else {
         return;
     };
-    // Each range as (start, count); a null size array means one descriptor
-    // per range.
-    let ranges = |n: u32, starts: *const u64, sizes: *const u32| -> Vec<(u64, u32)> {
-        (0..n as usize)
-            .map(|i| {
-                // SAFETY: the title passes `n` starts and sizes (or null sizes).
-                unsafe {
-                    (
-                        *starts.add(i),
-                        if sizes.is_null() { 1 } else { *sizes.add(i) },
-                    )
-                }
-            })
-            .collect()
-    };
-    if dst_starts.is_null() || src_starts.is_null() {
+    if dst_starts.is_null() || src_starts.is_null() || dst_ranges == 0 || src_ranges == 0 {
         return;
     }
-    let src = ranges(src_ranges, src_starts, src_sizes);
-    let mut dst = ranges(dst_ranges, dst_starts, dst_sizes).into_iter();
-    let (mut to, mut room) = dst.next().unwrap_or((0, 0));
-    for (mut from, mut left) in src {
+    let range_at = |starts: *const u64, sizes: *const u32, i: usize| -> (u64, u32) {
+        // SAFETY: the title passes `n` starts and sizes (or null sizes meaning 1 each).
+        unsafe { (*starts.add(i), if sizes.is_null() { 1 } else { *sizes.add(i) }) }
+    };
+    let mut di = 0usize;
+    let (mut to, mut room) = range_at(dst_starts, dst_sizes, 0);
+    di += 1;
+    for si in 0..src_ranges as usize {
+        let (mut from, mut left) = range_at(src_starts, src_sizes, si);
         while left > 0 {
             while room == 0 {
-                let Some(next) = dst.next() else { return };
-                (to, room) = next;
+                if di >= dst_ranges as usize {
+                    return;
+                }
+                (to, room) = range_at(dst_starts, dst_sizes, di);
+                di += 1;
             }
             let n = left.min(room);
             copy_simple(std::ptr::null(), n, to, from, kind);
@@ -2134,5 +2263,184 @@ mod tests {
         assert_eq!(norm_uav[10], uav[10]);
         assert_eq!(norm_uav[11], uav[11]);
         assert_eq!(&norm_uav[12..], &[0; 4]);
+    }
+
+    #[test]
+    fn copy_scatter_gather_handles_zero_sized_null_sizes_and_split_ranges() {
+        use super::{VIEWS_KIND, copy, increment};
+
+        let step = increment(VIEWS_KIND).unwrap() as usize;
+        assert_eq!(step, 32);
+
+        // Source has 5 distinct 32-byte slots; destination has 5 slots split across
+        // [0, 2, 0, 3] ranges while source is split across [1, 0, 4].
+        let mut src_buf = vec![0u8; 5 * step];
+        for i in 0..5 {
+            src_buf[i * step..(i + 1) * step].fill((0xA0 + i) as u8);
+        }
+        let mut dst_buf = vec![0u8; 5 * step];
+        let src_base = src_buf.as_ptr() as u64;
+        let dst_base = dst_buf.as_mut_ptr() as u64;
+
+        let src_starts = [src_base, src_base + step as u64, src_base + step as u64];
+        let src_sizes = [1u32, 0, 4];
+        let dst_starts = [dst_base, dst_base, dst_base + 2 * step as u64, dst_base + 2 * step as u64];
+        let dst_sizes = [0u32, 2, 0, 3];
+
+        copy(
+            std::ptr::null(),
+            dst_starts.len() as u32,
+            dst_starts.as_ptr(),
+            dst_sizes.as_ptr(),
+            src_starts.len() as u32,
+            src_starts.as_ptr(),
+            src_sizes.as_ptr(),
+            VIEWS_KIND,
+        );
+        assert_eq!(dst_buf, src_buf);
+
+        // Null size arrays mean 1 descriptor per range.
+        let mut dst_one = vec![0u8; 2 * step];
+        let s1 = [src_base + 4 * step as u64, src_base];
+        let d1 = [dst_one.as_mut_ptr() as u64, dst_one.as_mut_ptr() as u64 + step as u64];
+        copy(
+            std::ptr::null(),
+            2,
+            d1.as_ptr(),
+            std::ptr::null(),
+            2,
+            s1.as_ptr(),
+            std::ptr::null(),
+            VIEWS_KIND,
+        );
+        assert_eq!(&dst_one[..step], &src_buf[4 * step..5 * step]);
+        assert_eq!(&dst_one[step..], &src_buf[..step]);
+    }
+
+    #[test]
+    fn views_rwlock_read_first_words_for_and_view_at_roundtrip() {
+        use super::{View, view_at, words_for};
+
+        // A table-backed View (e.g. Sampler) goes through VIEWS RwLock read-first path.
+        let mut raw = [0u32; 13];
+        raw[0] = 0x55AA_1234;
+        raw[12] = 0x7788_99AA;
+        let v = View::Sampler(raw);
+        let [i, generation] = words_for(v.clone());
+        // Second call hits the read-first fast path and returns the exact same slot/gen.
+        assert_eq!(words_for(v.clone()), [i, generation]);
+        assert_eq!(view_at(i, generation), Some(v));
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_views_rwlock_vs_mutex_multithreaded() {
+        use std::hint::black_box;
+        use std::sync::{Arc, Barrier, Mutex, RwLock};
+        use std::time::Instant;
+        use super::{View, view_at, words_for};
+
+        const THREADS: usize = 8;
+        const ITERS: usize = 250_000;
+
+        // Populate 64 table-backed views.
+        let keys: Vec<[u32; 2]> = (0..64u32)
+            .map(|k| {
+                let mut raw = [0u32; 13];
+                raw[0] = 0xBEEF_0000 | k;
+                words_for(View::Sampler(raw))
+            })
+            .collect();
+        let keys = Arc::new(keys);
+
+        // Simulated Mutex<Vec<(View, u32)>> baseline.
+        let mut base_vec = Vec::new();
+        for k in 0..64u32 {
+            let mut raw = [0u32; 13];
+            raw[0] = 0xBEEF_0000 | k;
+            base_vec.push((View::Sampler(raw), 1u32));
+        }
+        let old_lock = Arc::new(Mutex::new(base_vec.clone()));
+        let new_lock = Arc::new(RwLock::new(base_vec));
+
+        let b = Arc::new(Barrier::new(THREADS));
+        let t0 = Instant::now();
+        let hs: Vec<_> = (0..THREADS)
+            .map(|tid| {
+                let l = old_lock.clone();
+                let b = b.clone();
+                std::thread::spawn(move || {
+                    b.wait();
+                    let mut sum = 0u32;
+                    for i in 0..ITERS {
+                        let idx = (i + tid) & 63;
+                        let g = l.lock().unwrap();
+                        if let (View::Sampler(r), 1) = &g[idx] {
+                            sum = sum.wrapping_add(r[0]);
+                        }
+                    }
+                    black_box(sum);
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let b = Arc::new(Barrier::new(THREADS));
+        let t0 = Instant::now();
+        let hs: Vec<_> = (0..THREADS)
+            .map(|tid| {
+                let l = new_lock.clone();
+                let b = b.clone();
+                std::thread::spawn(move || {
+                    b.wait();
+                    let mut sum = 0u32;
+                    for i in 0..ITERS {
+                        let idx = (i + tid) & 63;
+                        let g = l.read().unwrap();
+                        if let (View::Sampler(r), 1) = &g[idx] {
+                            sum = sum.wrapping_add(r[0]);
+                        }
+                    }
+                    black_box(sum);
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        let new_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // Also exercise actual `view_at` across 8 threads.
+        let b = Arc::new(Barrier::new(THREADS));
+        let t0 = Instant::now();
+        let hs: Vec<_> = (0..THREADS)
+            .map(|tid| {
+                let keys = keys.clone();
+                let b = b.clone();
+                std::thread::spawn(move || {
+                    b.wait();
+                    let mut sum = 0u32;
+                    for i in 0..ITERS {
+                        let [idx, generation] = keys[(i + tid) & 63];
+                        if let Some(View::Sampler(r)) = view_at(idx, generation) {
+                            sum = sum.wrapping_add(r[0]);
+                        }
+                    }
+                    black_box(sum);
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        let actual_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        eprintln!(
+            "VIEWS lookup (8t x {ITERS}): Mutex {old_ms:.2} ms -> RwLock {new_ms:.2} ms ({:.1}x); live view_at: {actual_ms:.2} ms",
+            old_ms / new_ms.max(0.001)
+        );
     }
 }

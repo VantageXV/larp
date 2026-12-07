@@ -189,6 +189,11 @@ DSTORAGE_DEFAULT="$(( (CPUS * 2) / 3 ))"
 export GAMEID="${GAMEID:-umu-default}"
 export PROTONPATH="$PROTON_DIR"
 export VKD3D_CONFIG="${VKD3D_CONFIG:-pipeline_library_app_cache}"
+# Proton sets VKD3D_SHADER_DEBUG=none unless PROTON_LOG: the shader compiler's
+# (dxil-spirv's) last words before it aborts the process ("Potentially
+# irreducible CFG detected?", "Fatal, detected infinite loop.") were lost,
+# and the run ended with code 3 and nothing logged. Its errors go to the log.
+export VKD3D_SHADER_DEBUG="${VKD3D_SHADER_DEBUG:-err}"
 
 export LARP_CACHE_DIR="${LARP_CACHE_DIR:-$(larp_to_wine_path "$LARP_LINUX_CACHE")}"
 export LARP_DATA_DIR="${LARP_DATA_DIR:-$(larp_to_wine_path "$LARP_LINUX_DATA/data")}"

@@ -135,7 +135,8 @@ pub(crate) struct Translated {
     /// ([`stores_images`]); true when its code is not known.
     pub(crate) stores_images: bool,
     /// A compute program's thread-group size on the console (`numthreads`;
-    /// a host group runs one console group, whatever its own size).
+    /// a host group runs one console group, whatever its own size, but for
+    /// a program split into its console waves: `HostShader::split_y`).
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
@@ -160,7 +161,7 @@ impl Shader {
             &self.translated,
             || {
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false);
+                let mut done = catch_translation(self.stage, &self.hash, false, || translate(&self.container, false));
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -307,7 +308,7 @@ impl Shader {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true);
+                let done = catch_translation(self.stage, &self.hash, true, || translate(&self.container, true));
                 drop(zone);
                 match done {
                     Ok(t) => {
@@ -347,7 +348,7 @@ pub(crate) static TRANSLATION_NS: [std::sync::atomic::AtomicU64; 2] =
 
 /// `cell`'s translation, made by `init` on first use, its time counted in
 /// [`TRANSLATION_NS`] unless it was there already.
-fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Translated>) -> Option<&Translated> {
+fn timed<T>(cell: &OnceLock<Option<T>>, init: impl FnOnce() -> Option<T>) -> Option<&T> {
     if let Some(t) = cell.get() {
         return t.as_ref();
     }
@@ -442,6 +443,21 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
 /// (`larp_shader::emit::translate_quad_masked`).
+fn catch_translation<T>(
+    stage: &str,
+    hash: &str,
+    quad_masked: bool,
+    translate: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(translate)) {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::error!(stage, hash, quad_masked, "shader: translation panicked");
+            Err("shader translation panicked".to_owned())
+        }
+    }
+}
+
 fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
     use larp_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
@@ -793,7 +809,7 @@ fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
 
 fn hand_out(
     shaders: Vec<Arc<Shader>>,
-    graphics: Option<Box<host::GraphicsState>>,
+    graphics: Option<Arc<host::GraphicsState>>,
     mut record: created::Record,
     iid: *const Iid,
     out: *mut This,
@@ -994,7 +1010,7 @@ pub(crate) extern "system" fn create_stream(
         }
         at = end;
     }
-    hand_out(shaders, Some(Box::new(graphics)), record, iid, out)
+    hand_out(shaders, Some(Arc::new(graphics)), record, iid, out)
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -1021,6 +1037,7 @@ pub(crate) mod host;
 mod make;
 mod pins;
 pub mod precompile;
+pub(crate) mod samplers;
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
@@ -1032,6 +1049,14 @@ pub(crate) fn save_lists_soon() {
 /// (`blobs::removal_note`).
 pub(crate) fn removal_note() -> String {
     blobs::removal_note()
+}
+
+/// The pipelines' part of the report of a host C runtime's `abort`: the
+/// creations running, the aborting thread's first (`blobs::abort_note`).
+/// A shader compiler in the host's D3D12 (vkd3d-proton's dxil-spirv) ends
+/// the process with `abort` on a program it cannot structure.
+pub fn abort_note() -> String {
+    blobs::abort_note()
 }
 
 /// `dump` prints every thread's stack (`larp_loader::dump_stacks`); the
@@ -1066,6 +1091,12 @@ pub fn holding_input() -> bool {
 /// (`make::wait_until_all_made`).
 pub fn wait_until_all_made() {
     make::wait_until_all_made();
+}
+
+/// The detour that calls [`wait_until_all_made`] is placed
+/// (`make::render_phases_hooked`).
+pub fn render_phases_hooked() {
+    make::render_phases_hooked();
 }
 
 /// Before the host device is made (`blobs::prepare_host`).
@@ -1349,6 +1380,7 @@ mod stream_tests {
                 half_accesses: 2,
                 constant_reads: Vec::new(),
                 slot_views: vec![(2, 4), (5, larp_shader::emit::EVERY_ENTRY)],
+                split_y: 0,
                 lds_meetings: [0; 2],
             },
             used: vec![
@@ -1474,6 +1506,7 @@ mod stream_tests {
                 half_accesses: 4,
                 constant_reads: Vec::new(),
                 slot_views: vec![(0, 1), (0, 7), (1, 3), (3, 10)],
+                split_y: 0,
                 lds_meetings: [0; 2],
             },
             used,
@@ -1548,4 +1581,30 @@ mod stream_tests {
             old_hash.as_secs_f64() / new_hash.as_secs_f64()
         );
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn a_translation_panic_is_cached_as_a_failed_shader_once() {
+    let cell = OnceLock::new();
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
+
+    let first = timed(&cell, || {
+        Some(
+            catch_translation("pixel", "panic-test", false, || {
+                attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                panic!("simulated shader translation panic");
+            })
+            .ok()?,
+        )
+    });
+    assert!(first.is_none());
+
+    let second = timed(&cell, || {
+        attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(())
+    });
+    assert!(second.is_none());
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 1);
 }

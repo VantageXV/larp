@@ -338,6 +338,84 @@ pub struct Capacities {
     pub alias_page_table_uses: [(usize, [u8; 3]); 4],
 }
 
+/// The title's 16-bit range allocator, whose two defects are issue #395's:
+/// the slot ensure reads a slot's two sizes outside the allocator's lock and
+/// only then runs helpers that each lock around themselves, so two workers
+/// can both pass the size test on one slot and overwrite a live node (the
+/// lists take a cycle: a walker spins, or a link becomes -1); and
+/// `is_free_node` accepts -1 as an index, which the merge then scales by the
+/// node's 20 bytes into a write far outside the array. Both fixes are ported
+/// from Victory-xmem (`crates/victory-loader/src/range_allocator.rs`,
+/// upstream PR #466, by vMohammad24, GPL-3.0-or-later; ported 2026-12-06):
+/// same sites, same mechanism, with the detour's relay and copy of the
+/// displaced instructions built by `larp_loader::detour` (`apps/larp`
+/// `hooks.rs` `range_allocator`).
+#[derive(Debug, Clone, Copy)]
+pub struct RangeAllocator {
+    /// `slot_ensure(this, size, slot) -> usize` (`+0xBC0380`, `.pdata`
+    /// `0xBC0380..0xBC0442`, one caller at `+0x82CD41`): reads slot A's and
+    /// slot B's sizes, then frees and allocates on whichever is short, and
+    /// ends in a tail call that reads the slot again. Wrapped whole so the
+    /// read, the four helper calls and the tail call are one step under the
+    /// allocator's lock.
+    pub slot_ensure: Function,
+    /// Offset in the image of the allocator's recursive critical section:
+    /// the lock object, its lock entry (`+0x4B40`, which counts its owner's
+    /// re-entries) and its unlock entry (`+0x4D9DAB0`). The helpers the slot
+    /// ensure calls take the same object, so the wrapper's lock nests.
+    pub lock_object: usize,
+    pub lock: usize,
+    pub unlock: usize,
+    /// `is_free_node`'s head check (`+0xAD52DB`), `je` -> `jbe`: the two
+    /// list heads are the array's last two nodes (`capacity-2`,
+    /// `capacity-1`), so "from the lower head up" is exactly the out-of-range
+    /// half, -1 included, and every legal node index means what it did.
+    pub is_free_node_head: Load,
+    /// Offsets in the image of the allocator's globals: the node array's
+    /// capacity (u32, `+0x908F01C`), the free-range watermark (u16,
+    /// `+0x908F02E`) and the two reserved list heads (u16,
+    /// `+0x908F030`/`+0x908F032`), which the init at `+0x5BA9270` sets to
+    /// the capacity's last two nodes. Logged once at the first slot ensure,
+    /// to see on the running image that they are what the patch assumes.
+    pub capacity: usize,
+    pub watermark: usize,
+    pub head_a: usize,
+    pub head_b: usize,
+}
+
+/// The frame's lookup of a visible item in the table of the frame's items,
+/// whose probe has no end (issues #1739, #1768, #395's third crash). The
+/// fill (`frameheap_view_finish_fill_items`, its call at `+0x3195D`) calls
+/// `fill` for each item, which makes the item's key and walks the table's
+/// buckets for it with no test for an empty slot: a key the table lacks
+/// keeps that thread there for good, the frame never ends, and after 20 s
+/// the title's watchdog ends the process with a write to 0 at `+0x2215C35`.
+/// `find` is the title's own lookup in the same table, which stops at the
+/// first empty slot and returns -1 for a key the table lacks. The hook
+/// (`apps/larp` `hooks.rs` `frame_item_lookup`) asks `find` first and skips
+/// an item whose key is absent; `fill` returns nothing and its caller goes
+/// on to the next item either way. Why a key can be absent is not known:
+/// the console never gets there (it would spin as well), so this is a
+/// guard, and each skipped key is logged.
+#[derive(Debug, Clone, Copy)]
+pub struct FrameItemLookup {
+    /// `fill(flags, item, view, ...)` (`+0x50EB750`, seven arguments,
+    /// nothing returned). Its key: `0x1FFFF` for a null item, else the
+    /// item's pool (the byte at `item+0x30`) in bits 17..21, its index in
+    /// that pool in bits 0..16 and the slot's generation in bits 22..31.
+    pub fill: Function,
+    /// `find(key) -> i32` (`+0x56C6340`): the slot of `key`, or -1.
+    pub find: usize,
+    /// Offset in the image of the table of pools the key is made from
+    /// (eight bytes each, by the item's pool byte; `+0xABBE7C0`): each
+    /// pool's base (u64 at +0), its item size (u32 at +8) and its
+    /// generations (a pointer at +0x28 to a u32 each).
+    pub pools: usize,
+    /// Offset in the image of the item table's bucket count (u32,
+    /// `+0x876FC48`); its buckets' pointer follows at +8.
+    pub buckets: usize,
+}
+
 /// The title's pick of its upscaler (`LARP_UPSCALER`, `larp_gpu::dlss`).
 #[derive(Debug, Clone, Copy)]
 pub struct UpscalerMode {
@@ -1207,6 +1285,14 @@ pub struct Hooks {
     pub wcheap: Option<WcHeapWrites>,
     pub upscaler_mode: Option<UpscalerMode>,
     pub capacities: Option<Capacities>,
+    /// The title's 16-bit range allocator: its slot ensure wrapped in the
+    /// allocator's own lock, and its free-node check made to reject the -1
+    /// link (issue #395, `apps/larp` `hooks.rs` `range_allocator`).
+    pub range_allocator: Option<RangeAllocator>,
+    /// The frame's item lookup, made to skip an item the table lacks
+    /// instead of probing for it for good (`apps/larp` `hooks.rs`
+    /// `frame_item_lookup`).
+    pub frame_item_lookup: Option<FrameItemLookup>,
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
     pub viewports: Option<Viewports>,
@@ -1621,6 +1707,17 @@ const HOOKS: &[Hooks] = &[Hooks {
         camera: 0xC0,
         perspective: 0x6D0,
     }),
+    // push r15, r14, r13, r12, rsi, rdi, rbp, rbx; sub rsp, 28h.
+    frame_item_lookup: Some(FrameItemLookup {
+        fill: Function {
+            rva: 0x50E_B750,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28],
+            rip_relative: &[],
+        },
+        find: 0x56C_6340,
+        pools: 0xABB_E7C0,
+        buckets: 0x876_FC48,
+    }),
     subrender: Some(&crate::subrender::SUBRENDER),
     capacities: Some(Capacities {
         wc_heap: [(0x618_6268, 0x4FD0_0000), (0x618_62B8, 0x8970_0000)],
@@ -1641,6 +1738,27 @@ const HOOKS: &[Hooks] = &[Hooks {
             (0x247_40EC, [0x4C, 0x8D, 0x1D]),
             (0x5EB_278D, [0x4C, 0x8D, 0x05]),
         ],
+    }),
+    // push rsi, rdi, rbp, rbx; sub rsp, 28h; mov ebp, [r8+4]; mov rdi, r8.
+    range_allocator: Some(RangeAllocator {
+        slot_ensure: Function {
+            rva: 0xBC_0380,
+            entry: &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x41, 0x8B, 0x68, 0x04, 0x4C, 0x89, 0xC7],
+            rip_relative: &[],
+        },
+        lock_object: 0x76B_8E70,
+        lock: 0x4B40,
+        unlock: 0x4D9_DAB0,
+        // cmp word [908F030h], cx; je short (the free node's head check).
+        is_free_node_head: Load {
+            rva: 0xAD_52DB,
+            old: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x74, 0x0A],
+            new: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x76, 0x0A],
+        },
+        capacity: 0x908_F01C,
+        watermark: 0x908_F02E,
+        head_a: 0x908_F030,
+        head_b: 0x908_F032,
     }),
     upscaler_mode: Some(UpscalerMode {
         pick: Function {

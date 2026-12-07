@@ -16,6 +16,8 @@
 
 mod font;
 pub mod perf;
+mod painted;
+pub mod panels;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -85,6 +87,59 @@ pub struct Row {
 pub struct Panel {
     pub columns: u16,
     pub rows: Vec<Row>,
+}
+
+/// The columns kept clear between a row's left text and a value held
+/// against its right edge, by [`Panel::fit`].
+const FIT_GAP: u16 = 2;
+
+impl Panel {
+    /// Widens the panel to what its rows need, at least `least` columns, and
+    /// moves every span held against the right edge (its last column the
+    /// edge's) out with it. A row needs a span that ends past the edge, and
+    /// a value at the edge [`FIT_GAP`] columns clear of the text before it.
+    /// The panels lay their values against a width their English labels fit
+    /// in; translated labels run longer ("não nomeada por nenhum pool" is 27
+    /// columns of a 30-column panel), and a fixed width drew them under their
+    /// values. A head row's first span takes two columns a character.
+    pub fn fit(mut self, least: u16) -> Self {
+        let edge = self.columns;
+        let width = |row: &Row, i: usize| {
+            let big = if row.band == Band::Head && i == 0 { 2 } else { 1 };
+            larp_core::i18n::display_width(&row.spans[i].text) as u16 * big
+        };
+        let mut wanted = edge.max(least);
+        for row in &self.rows {
+            if matches!(row.band, Band::Bars(_) | Band::Meter { .. } | Band::Rule) {
+                continue;
+            }
+            let mut spans: Vec<(u16, u16)> =
+                (0..row.spans.len()).map(|i| (row.spans[i].column, row.spans[i].column + width(row, i))).collect();
+            spans.sort_unstable();
+            let mut reach = 0u16;
+            for (start, end) in spans {
+                if end == edge && start > 0 && reach > 0 {
+                    // Moved out by what it lacks, it ends that far past the edge.
+                    wanted = wanted.max(edge + (reach + FIT_GAP).saturating_sub(start));
+                } else {
+                    wanted = wanted.max(end);
+                }
+                reach = reach.max(end);
+            }
+        }
+        let moved = wanted - edge;
+        if moved > 0 {
+            for row in &mut self.rows {
+                for i in 0..row.spans.len() {
+                    if row.spans[i].column + width(row, i) == edge && row.spans[i].column > 0 {
+                        row.spans[i].column += moved;
+                    }
+                }
+            }
+        }
+        self.columns = wanted;
+        self
+    }
 }
 
 /// A place a panel is drawn at, each with a panel of its own: the middle
@@ -162,6 +217,11 @@ pub fn hide() {
     take_away(Place::Middle);
 }
 
+/// Shows in the corner, from the next present on, the picture `painter` paints.
+pub(crate) fn show_painted_in_corner(painter: Painter) {
+    put_content(Place::Corner, Content::Painted(painter));
+}
+
 /// Shows `panel` in the top left corner from the next present on, in place
 /// of the one shown there.
 pub(crate) fn show_in_corner(panel: Panel) {
@@ -182,6 +242,41 @@ pub(crate) fn show_at_top(panel: Panel) {
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
     take_away(Place::Top);
+}
+
+/// Runs `job` on the overlay's own thread, in the order given: the work of
+/// making and drawing a panel, kept off the present
+/// (`crate::perf_flags::overlay_off_present`). Runs it here if the thread
+/// cannot be started.
+pub(crate) fn off_present(job: impl FnOnce() + Send + 'static) {
+    type Job = Box<dyn FnOnce() + Send>;
+    static TO: std::sync::OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> = std::sync::OnceLock::new();
+    let to = TO.get_or_init(|| {
+        let (to, from) = std::sync::mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("larp overlay".into())
+            .spawn(move || {
+                for job in from {
+                    job();
+                }
+            })
+            .ok()
+            .map(|_| Mutex::new(to))
+    });
+    let job: Job = Box::new(job);
+    let job = match to {
+        Some(to) => match to.lock().unwrap_or_else(|e| e.into_inner()).send(job) {
+            Ok(()) => return,
+            Err(e) => e.0,
+        },
+        None => job,
+    };
+    job();
+}
+
+/// The number of the panel shown at `place`, if one is.
+fn number_at(place: Place) -> Option<u64> {
+    SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|p| p.0)
 }
 
 /// Whether a panel is to be drawn.
@@ -852,7 +947,7 @@ mod copy {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, raster, scale, size, squeeze, squeeze_of};
+    use super::{Look, PLACES, Panel, Picture, Place, SLOTS, Texel, encode, number_at, picture, raster, scale, size, squeeze, squeeze_of};
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
@@ -886,6 +981,41 @@ mod copy {
     }
 
     static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+
+    /// A place's picture drawn on the overlay's thread, for `output`,
+    /// waiting for the present to take it; `encoded` its rows in the
+    /// output's format at the copy's pitch.
+    struct Ready {
+        output: (u32, u32, i32, (u32, u32)),
+        number: u64,
+        picture: Picture,
+        inset: u32,
+        encoded: Vec<u8>,
+    }
+
+    static READY: [Mutex<Option<Ready>>; 3] = [const { Mutex::new(None) }; 3];
+    /// A picture of the place is being drawn on the overlay's thread.
+    static MAKING: [std::sync::atomic::AtomicBool; 3] = [const { std::sync::atomic::AtomicBool::new(false) }; 3];
+
+    /// `panel` drawn for `place` on an output `width` x `height`, made
+    /// `squeeze_by` as wide and high, and how far it stands in from the
+    /// edges; none if it does not fit.
+    fn draw_panel(place: Place, panel: &Panel, width: u32, height: u32, (fx, fy): (f32, f32)) -> Option<(Picture, u32)> {
+        let (picture, inset) = match place {
+            Place::Middle => {
+                let s = scale(panel, width, height);
+                (s > 0).then_some(())?;
+                (raster(panel, Look::menu(s)), 0)
+            }
+            Place::Corner | Place::Top => {
+                let look = Look::corner(corner_scale(height));
+                let (w, h) = size(panel, &look);
+                (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
+                (raster(panel, look), look.px(CORNER_INSET))
+            }
+        };
+        Some((squeeze(picture, fx, fy), inset))
+    }
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -939,23 +1069,45 @@ mod copy {
         }
         let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false });
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
-        let draw = |panel: &Panel| {
-            let (picture, inset) = match place {
-                Place::Middle => {
-                    let s = scale(panel, width, height);
-                    (s > 0).then_some(())?;
-                    (raster(panel, Look::menu(s)), 0)
-                }
-                Place::Corner | Place::Top => {
-                    let look = Look::corner(corner_scale(height));
-                    let (w, h) = size(panel, &look);
-                    (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
-                    (raster(panel, look), look.px(CORNER_INSET))
+        let pitch_of = move |w: u32| (w as u64 * texel.bytes() as u64).next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+        // The corner's panel (the performance panel, made anew four times a
+        // second) is drawn on the overlay's thread: the present takes the
+        // last finished picture and goes on with the one it has meanwhile.
+        let made = if place == Place::Corner && crate::perf_flags::overlay_off_present() {
+            let ready = {
+                let mut ready = READY[place as usize].lock().unwrap_or_else(|e| e.into_inner());
+                match ready.take() {
+                    Some(r) if r.output == output && r.number > d.number => Some(r),
+                    Some(r) if r.output == output => {
+                        *ready = Some(r);
+                        None
+                    }
+                    _ => None,
                 }
             };
-            Some((squeeze(picture, fx, fy), inset))
+            let have = ready.as_ref().map_or(d.number, |r| r.number);
+            if number_at(place).is_some_and(|n| n != have)
+                && !MAKING[place as usize].swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                super::off_present(move || {
+                    let made = picture(place, 0, (width, height), (fx, fy), |p| draw_panel(place, p, width, height, (fx, fy)));
+                    if let Some((number, picture, inset)) = made {
+                        let pitch = pitch_of(picture.width);
+                        let mut encoded = vec![0u8; (pitch * u64::from(picture.height)) as usize];
+                        // SAFETY: `encoded` is `pitch` bytes a row for the picture's rows.
+                        unsafe { encode(&picture, texel, encoded.as_mut_ptr(), pitch as usize) };
+                        *READY[place as usize].lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(Ready { output, number, picture, inset, encoded });
+                    }
+                    MAKING[place as usize].store(false, std::sync::atomic::Ordering::Release);
+                });
+            }
+            ready.map(|r| (r.number, r.picture, r.inset, Some(r.encoded)))
+        } else {
+            picture(place, d.number, (width, height), (fx, fy), |p| draw_panel(place, p, width, height, (fx, fy)))
+                .map(|(number, picture, inset)| (number, picture, inset, None))
         };
-        if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), draw) {
+        if let Some((number, picture, inset, encoded)) = made {
             if let Some(rgba) = picture.rgba.as_ref().filter(|_| super::blend::ready(host, format)) {
                 let pitch = u64::from(picture.width) * 4;
                 let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
@@ -975,11 +1127,10 @@ mod copy {
                 d.number = number;
                 d.inset = 0;
                 d.blend = true;
-                return blended(host, list, back, format, width, height, d);
+                return blended(host, list, back, format, width, height, d, place);
             }
             d.blend = false;
-            let pitch = (picture.width as u64 * texel.bytes() as u64)
-                .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+            let pitch = pitch_of(picture.width);
             let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
             let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                 Offset: 0,
@@ -993,13 +1144,18 @@ mod copy {
             };
             // SAFETY: the new buffer, mapped, is `pitch` bytes a row for the
             // picture's rows, and nothing reads it yet.
-            unsafe { encode(&picture, texel, data, pitch as usize) };
+            match encoded.filter(|e| e.len() as u64 == pitch * u64::from(picture.height)) {
+                // SAFETY: as above; drawn on the overlay's thread at this pitch.
+                Some(e) => unsafe { std::ptr::copy_nonoverlapping(e.as_ptr(), data, e.len()) },
+                // SAFETY: as above.
+                None => unsafe { encode(&picture, texel, data, pitch as usize) },
+            }
             d.buffer = Some((resource, footprint));
             d.number = number;
             d.inset = inset;
         }
         if d.blend {
-            return blended(host, list, back, format, width, height, d);
+            return blended(host, list, back, format, width, height, d, place);
         }
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
@@ -1009,7 +1165,7 @@ mod copy {
         }
         let (x, y) = match place {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => (inset, inset),
+            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
             Place::Top => ((width - f.Width) / 2, inset),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
@@ -1040,14 +1196,98 @@ mod copy {
         width: u32,
         height: u32,
         d: &Drawn,
+        place: Place,
     ) -> Option<ID3D12Resource> {
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
         if f.Width > width || f.Height > height {
             return None;
         }
-        let at = ((width - f.Width) / 2, (height - f.Height) / 2);
+        let at = match place {
+            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
+            _ => ((width - f.Width) / 2, (height - f.Height) / 2),
+        };
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
             .then(|| buffer.clone())
+    }
+
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Band, Panel, Row, Span, Tone};
+
+    #[test]
+    fn off_present_runs_jobs_in_order_off_the_caller() {
+        let (to, from) = std::sync::mpsc::channel();
+        let here = std::thread::current().id();
+        for i in 0..50 {
+            let to = to.clone();
+            super::off_present(move || to.send((i, std::thread::current().id())).expect("receiver alive"));
+        }
+        let got: Vec<_> = (0..50).map(|_| from.recv_timeout(std::time::Duration::from_secs(5)).expect("a job ran")).collect();
+        assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), (0..50).collect::<Vec<_>>());
+        assert!(got.iter().all(|g| g.1 != here));
+    }
+
+    fn row(spans: &[(u16, &str)]) -> Row {
+        Row {
+            band: Band::Plain,
+            spans: spans.iter().map(|&(column, text)| Span { column, text: text.into(), tone: Tone::Text }).collect(),
+        }
+    }
+
+    fn columns(row: &Row) -> Vec<u16> {
+        row.spans.iter().map(|s| s.column).collect()
+    }
+
+    #[test]
+    fn a_panel_whose_labels_fit_keeps_its_width() {
+        let panel = Panel { columns: 30, rows: vec![row(&[(0, "named by no pool"), (24, "504 MB")])] }.fit(0);
+        assert_eq!(panel.columns, 30);
+        assert_eq!(columns(&panel.rows[0]), [0, 24]);
+    }
+
+    #[test]
+    fn a_long_label_widens_the_panel_and_moves_its_value_out() {
+        let panel = Panel {
+            columns: 30,
+            rows: vec![row(&[(0, "não nomeada por nenhum pool"), (24, "504 MB")]), row(&[(0, "RAM"), (24, "6.3 GB")])],
+        }
+        .fit(0);
+        // 27 columns of label, two clear, six of value.
+        assert_eq!(panel.columns, 35);
+        assert_eq!(columns(&panel.rows[0]), [0, 29]);
+        assert_eq!(columns(&panel.rows[1]), [0, 29]);
+    }
+
+    #[test]
+    fn a_title_past_the_edge_widens_the_panel() {
+        let panel = Panel { columns: 40, rows: vec![row(&[(0, "Carregando cache de pipelines"), (27, "46016 / 84251")])] }
+            .fit(0);
+        assert_eq!(panel.columns, 44);
+        assert_eq!(columns(&panel.rows[0]), [0, 31]);
+    }
+
+    #[test]
+    fn the_width_does_not_fall_under_the_least_asked() {
+        let panel = Panel { columns: 30, rows: vec![row(&[(0, "RAM"), (24, "6.3 GB")])] }.fit(33);
+        assert_eq!(panel.columns, 33);
+        assert_eq!(columns(&panel.rows[0]), [0, 27]);
+    }
+
+    #[test]
+    fn a_head_rows_large_figure_counts_twice() {
+        let head = Row {
+            band: Band::Head,
+            spans: vec![
+                Span { column: 0, text: "144".into(), tone: Tone::Heading },
+                Span { column: 7, text: "(288)".into(), tone: Tone::Text },
+                Span { column: 13, text: "fps".into(), tone: Tone::Dim },
+                Span { column: 23, text: "6.9 ms".into(), tone: Tone::Value },
+            ],
+        };
+        let panel = Panel { columns: 29, rows: vec![head] }.fit(0);
+        assert_eq!(panel.columns, 29);
     }
 }
