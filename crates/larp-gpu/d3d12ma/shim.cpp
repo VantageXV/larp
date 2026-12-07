@@ -87,6 +87,16 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
 // and measures a Vulkan image through Wine's thunks, and the title's place of a scene's loaded
 // textures asks it thousands of times (twice for one placed on 4 KiB): hitches of 300-700 ms with
 // the placing thread inside it while the title's main thread waited for the place.
+// DirectX-Headers exposes the COM return buffer explicitly on Windows GNU.
+static D3D12_RESOURCE_ALLOCATION_INFO allocation_info_raw(ID3D12Device* device, const D3D12_RESOURCE_DESC* desc) {
+#if defined(_MSC_VER) || !defined(_WIN32)
+    return device->GetResourceAllocationInfo(0, 1, desc);
+#else
+    D3D12_RESOURCE_ALLOCATION_INFO info;
+    return *device->GetResourceAllocationInfo(&info, 0, 1, desc);
+#endif
+}
+
 static D3D12_RESOURCE_ALLOCATION_INFO allocation_info(ID3D12Device* device, const D3D12_RESOURCE_DESC* desc) {
     static std::mutex lock;
     static std::unordered_map<std::string, D3D12_RESOURCE_ALLOCATION_INFO> known;
@@ -108,7 +118,7 @@ static D3D12_RESOURCE_ALLOCATION_INFO allocation_info(ID3D12Device* device, cons
         auto found = known.find(key);
         if (found != known.end()) return found->second;
     }
-    const D3D12_RESOURCE_ALLOCATION_INFO info = device->GetResourceAllocationInfo(0, 1, desc);
+    const D3D12_RESOURCE_ALLOCATION_INFO info = allocation_info_raw(device, desc);
     if (info.SizeInBytes != UINT64_MAX) {
         std::lock_guard<std::mutex> held(lock);
         known.emplace(std::move(key), info);
@@ -125,6 +135,7 @@ extern "C" UINT64 larp_d3d12ma_allocation_size(ID3D12Device* device, const D3D12
 // The host allows 4 KiB for a texture whose most detailed level is 64 KiB at most, and such a
 // texture with all its levels takes under 128 KiB; the device says whether one asked is allowed.
 static const UINT64 SMALL_MOST = 128 << 10;
+
 
 // What `desc` takes placed on 4 KiB, where that is allowed and is less than `whole` (what it takes
 // at the default alignment): `desc` then names that alignment, as the placed texture's description
