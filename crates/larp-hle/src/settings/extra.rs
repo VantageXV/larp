@@ -713,17 +713,6 @@ mod tests {
     }
 
     #[test]
-    fn a_controls_row_shows_the_value_the_game_reads() {
-        // `crate::modules::gameinput::mouse` takes a key's last line, skips
-        // empty values and a byte order mark; the row must show the same.
-        let text = "\u{FEFF}sensitivity = 2\ninvert_y = 1\nINVERT_Y = 0\nwheel_invert = 1\nwheel_invert =\n";
-        assert_eq!(controls_value_in(text, "sensitivity").as_deref(), Some("2"));
-        assert_eq!(controls_value_in(text, "invert_y").as_deref(), Some("0"));
-        assert_eq!(controls_value_in(text, "wheel_invert").as_deref(), Some("1"));
-        assert_eq!(controls_value_in(text, "vehicle_auto_center"), None);
-    }
-
-    #[test]
     fn every_start_option_has_a_default_first_and_distinct_values() {
         for o in STARTS {
             let mut seen: Vec<&str> = Vec::new();

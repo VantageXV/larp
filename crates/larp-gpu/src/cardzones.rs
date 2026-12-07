@@ -1571,7 +1571,7 @@ fn worst_report(frames: f64) {
     let (frame, us, pipes) = std::mem::replace(&mut *WORST.lock().unwrap_or_else(|e| e.into_inner()), (0, 0, [0; 2]));
     let per_frame = PER_FRAME.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
     let hz: [Option<u64>; 2] =
-        std::array::from_fn(|q| crate::host::host().and_then(|h| h.queue_clock(q)).map(|(_, hz)| hz).filter(|&hz| hz != 0));
+        std::array::from_fn(|q| crate::host::host_if_initialized().and_then(|h| h.queue_clock(q)).map(|(_, hz)| hz).filter(|&hz| hz != 0));
     let ms = |q: usize, ticks: u64| hz[q].map_or(0.0, |hz| ticks as f64 * 1e3 / hz as f64);
     if crate::framelog::on() {
         let rows: Vec<(u64, f64, f64)> = per_frame

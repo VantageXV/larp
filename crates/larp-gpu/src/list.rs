@@ -3309,6 +3309,7 @@ mod pix_table_tests {
             state: Default::default(),
             earlier: Vec::new(),
             gate: Vec::new(),
+            mixed: false,
             taken: std::sync::atomic::AtomicBool::new(false),
             worked: std::sync::atomic::AtomicBool::new(false),
             syncs: std::sync::atomic::AtomicU32::new(0),
