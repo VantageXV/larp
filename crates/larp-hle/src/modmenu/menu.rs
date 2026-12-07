@@ -191,6 +191,8 @@ pub(super) struct Menu {
     pub(super) saved: Vec<[f32; 3]>,
     /// The preset names known, by hash.
     pub(super) names: HashMap<u32, &'static str>,
+    /// The garage swap pressed once: the next press of it confirms.
+    armed: bool,
 }
 
 impl Default for Menu {
@@ -214,6 +216,7 @@ impl Default for Menu {
             presets: HashMap::new(),
             saved: Vec::new(),
             names: super::preset_names(),
+            armed: false,
         }
     }
 }
@@ -367,22 +370,27 @@ impl Menu {
                 }));
                 rows
             }
-            Page::Garage => vec![
-                item("Makes the car you are in Jason's", Act::Info),
-                item("personal vehicle, kept in his garage.", Act::Info),
-                if self.jason && self.in_vehicle {
-                    item("Replace Jason's personal vehicle", Act::Run(Command::GarageSwap))
+            Page::Garage => {
+                const REPLACE: &str = "Replace Jason's personal vehicle";
+                let swap = if !super::GARAGE_READY.load(std::sync::atomic::Ordering::Relaxed) {
+                    valued(REPLACE, "not available", Tone::Dim, Act::Info)
+                } else if !self.jason {
+                    valued(REPLACE, "play as Jason", Tone::Dim, Act::Run(Command::GarageSwap))
+                } else if !self.in_vehicle {
+                    valued(REPLACE, "get in a car", Tone::Dim, Act::Run(Command::GarageSwap))
+                } else if self.armed {
+                    valued("Press Enter again to confirm", "sure?", Tone::Later, Act::Run(Command::GarageSwap))
                 } else {
-                    valued(
-                        "Replace Jason's personal vehicle",
-                        if self.jason { "get in a car" } else { "play as Jason" },
-                        Tone::Dim,
-                        Act::Run(Command::GarageSwap),
-                    )
-                },
-                item("The car it replaces may leave his garage.", Act::Info),
-                item("Wait for the confirmation before saving.", Act::Info),
-            ],
+                    item(REPLACE, Act::Run(Command::GarageSwap))
+                };
+                vec![
+                    item("Makes the car you are in Jason's", Act::Info),
+                    item("personal vehicle, kept in his garage.", Act::Info),
+                    swap,
+                    item("The car it replaces may leave his garage.", Act::Info),
+                    item("Save the game afterwards to keep it.", Act::Info),
+                ]
+            }
         }
     }
 
@@ -407,6 +415,8 @@ impl Menu {
 
     /// One press (or repeat) of `act` (an [`action`] bit).
     pub(super) fn press(&mut self, act: u32) {
+        // Any press but the confirming one takes a first garage press back.
+        let armed = std::mem::take(&mut self.armed);
         if act == action::TOGGLE {
             self.open = !self.open;
             return;
@@ -418,6 +428,16 @@ impl Menu {
         let n = items.len().max(1);
         let cursor = self.cursor().min(n - 1);
         let current = items.get(cursor).map(|i| i.act);
+        if act == action::SELECT && current == Some(Act::Run(Command::GarageSwap)) && self.jason && self.in_vehicle {
+            if armed {
+                self.commands.push(Command::GarageSwap);
+                self.status = "Checking Jason's garage...".into();
+            } else {
+                self.armed = true;
+                self.status = "Press Enter (A) again to replace his car".into();
+            }
+            return;
+        }
         match act {
             action::UP => self.set_cursor((cursor + n - 1) % n),
             action::DOWN => self.set_cursor((cursor + 1) % n),
@@ -602,6 +622,25 @@ mod tests {
         assert!(m.open);
         m.press(action::BACK);
         assert!(!m.open);
+    }
+
+    #[test]
+    fn the_garage_swap_needs_a_second_press() {
+        // As if the swap were available (no other test reads this).
+        super::super::GARAGE_READY.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut m = Menu { open: true, jason: true, in_vehicle: true, ..Menu::default() };
+        m.open_page(Page::Garage);
+        let row = m.items(Page::Garage).iter().position(|i| i.act == Act::Run(Command::GarageSwap));
+        m.set_cursor(row.expect("the swap row"));
+        m.press(action::SELECT);
+        assert!(m.commands.is_empty() && m.armed);
+        // Moving away takes the first press back.
+        m.press(action::DOWN);
+        m.press(action::UP);
+        assert!(!m.armed);
+        m.press(action::SELECT);
+        m.press(action::SELECT);
+        assert_eq!(m.commands, vec![Command::GarageSwap]);
     }
 
     #[test]

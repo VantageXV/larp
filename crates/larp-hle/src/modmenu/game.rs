@@ -27,7 +27,7 @@ use super::{Command, Report, Wants, models};
 const FRAME_COUNT: usize = 0x0ABB_EF44;
 /// In the title's TLS block: the script thread running (the calling
 /// program's context) and the strong-handle table of this OS thread.
-const TLS_SCRIPT: usize = 0x1478;
+pub(super) const TLS_SCRIPT: usize = 0x1478;
 const TLS_HANDLES: usize = 0x1470;
 /// The creation task's type (the calling program imports it).
 const VEHICLE_TASK: u64 = 0xB160_382E_3F59_FF92;
@@ -83,6 +83,9 @@ static ELECTED_FRAME: AtomicU32 = AtomicU32::new(0);
 static WORKED: AtomicU32 = AtomicU32::new(u32::MAX);
 /// Set if the menu's work panicked: it is not done again.
 static BROKEN: AtomicBool = AtomicBool::new(false);
+/// Set while a garage swap waits for the main story's script, which runs
+/// its steps ([`story_visit`]) on whichever OS thread runs that script.
+static GARAGE_WAITING: AtomicBool = AtomicBool::new(false);
 /// Frames a thread may skip before another takes the work over.
 const ELECTION_FRAMES: u32 = 120;
 
@@ -121,12 +124,12 @@ pub(super) unsafe extern "C" fn player_ped_id(context: *mut Context) {
     unsafe { original(context) }
 }
 
-fn base() -> usize {
+pub(super) fn base() -> usize {
     BASE.load(Ordering::Relaxed)
 }
 
 /// A plausible address of the process's (not null, not kernel).
-fn plausible(at: usize) -> bool {
+pub(super) fn plausible(at: usize) -> bool {
     (0x1_0000..0x7FFF_FFFF_0000).contains(&at)
 }
 
@@ -134,9 +137,29 @@ fn plausible(at: usize) -> bool {
 ///
 /// # Safety
 /// `at`, if plausible, holds a readable `T` (the title's structures, read as it reads them).
-unsafe fn read<T: Copy>(at: usize) -> Option<T> {
+pub(super) unsafe fn read<T: Copy>(at: usize) -> Option<T> {
     // SAFETY: the caller's contract.
     plausible(at).then(|| unsafe { (at as *const T).read_unaligned() })
+}
+
+/// Reads a `T` (a plain integer) at `at` through the kernel: `None` if `at`
+/// is not plausible or not readable, an unmapped page reported rather than
+/// faulted on. For pointers found in script data, which may be stale.
+pub(super) fn peek<T: Copy>(at: usize) -> Option<T> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if !plausible(at) {
+        return None;
+    }
+    let mut value = std::mem::MaybeUninit::<T>::uninit();
+    let mut done = 0usize;
+    // SAFETY: the kernel checks the source and writes at most the value's
+    // size into it, saying how much.
+    let ok = unsafe {
+        ReadProcessMemory(GetCurrentProcess(), at as *const _, value.as_mut_ptr().cast(), size_of::<T>(), &mut done)
+    };
+    // SAFETY: all of it written; any bit pattern is a plain integer.
+    (ok != 0 && done == size_of::<T>()).then(|| unsafe { value.assume_init() })
 }
 
 /// The calling thread's TLS block of the title's.
@@ -160,6 +183,10 @@ unsafe fn visit() {
     let base = base();
     // SAFETY: the counter is a global of the image.
     let frame = unsafe { ((base + FRAME_COUNT) as *const u32).read_volatile() };
+    if GARAGE_WAITING.load(Ordering::Relaxed) {
+        // SAFETY: as this function's.
+        unsafe { story_visit() };
+    }
     // SAFETY: plain call.
     let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     let elected = ELECTED.load(Ordering::Relaxed);
@@ -168,12 +195,13 @@ unsafe fn visit() {
         if elected != 0 && idle < ELECTION_FRAMES {
             return;
         }
+        let Some(mut game) = try_game() else { return };
         if ELECTED.compare_exchange(elected, me, Ordering::Relaxed, Ordering::Relaxed).is_err() {
             return;
         }
         tracing::info!(thread = me, "story menu: works on this script thread");
         // Handles held by the thread before are its own: they are dropped, not read.
-        game().abandon();
+        game.abandon();
     }
     ELECTED_FRAME.store(frame, Ordering::Relaxed);
     let block = tls_block();
@@ -181,8 +209,9 @@ unsafe fn visit() {
     if block == 0 || unsafe { read::<usize>(block + TLS_SCRIPT) }.unwrap_or(0) == 0 {
         return;
     }
+    // Busy with a garage step on another OS thread: a later visit does it.
+    let Some(mut game) = try_game() else { return };
     let first = WORKED.swap(frame, Ordering::Relaxed) != frame;
-    let mut game = game();
     if first {
         // SAFETY: as this function's.
         unsafe { game.tick(frame, block) };
@@ -194,14 +223,42 @@ unsafe fn visit() {
     }
 }
 
-fn game() -> std::sync::MutexGuard<'static, Game> {
-    static GAME: std::sync::LazyLock<Mutex<Game>> = std::sync::LazyLock::new(|| Mutex::new(Game::default()));
-    GAME.lock().unwrap_or_else(|e| e.into_inner())
+/// A visit from the main story's script while a garage swap waits for it:
+/// the swap's step, on that script (its scripts own Jason's garage).
+///
+/// # Safety
+/// As [`visit`].
+unsafe fn story_visit() {
+    let block = tls_block();
+    if block == 0 {
+        return;
+    }
+    // SAFETY: the calling thread's block, and the script running on it.
+    let story = unsafe { super::script::running(block).and_then(|t| super::script::root_name(t)) };
+    if story != Some(super::garage::MAIN_STORY) {
+        return;
+    }
+    // Busy on another OS thread (the frame's work): the next visit does it.
+    let Some(mut game) = try_game() else { return };
+    // SAFETY: as this function's, `block` the calling thread's.
+    unsafe { game.step_garage(block) };
+}
+
+static GAME: std::sync::LazyLock<Mutex<Game>> = std::sync::LazyLock::new(|| Mutex::new(Game::default()));
+
+/// The game side's state, unless another OS thread has it: script threads
+/// never wait on each other here.
+fn try_game() -> Option<std::sync::MutexGuard<'static, Game>> {
+    match GAME.try_lock() {
+        Ok(game) => Some(game),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
 }
 
 /// An entity reference (two cells).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct Ent([u64; 2]);
+pub(super) struct Ent(pub(super) [u64; 2]);
 
 impl Ent {
     fn is_null(&self) -> bool {
@@ -325,6 +382,8 @@ struct Game {
     saved: Vec<Place>,
     /// Presets by model key, as read from a vehicle of the model.
     presets: HashMap<u64, Vec<u32>>,
+    /// A garage swap under way.
+    garage: Option<super::garage::Job>,
 }
 
 impl Game {
@@ -346,20 +405,55 @@ impl Game {
             return;
         }
         let vehicle = unsafe { vehicle_of(me) };
-        let (wants, commands) = super::exchange(Report {
-            in_vehicle: vehicle.is_some(),
-            // SAFETY: as above.
-            jason: unsafe { natives::call(N::GetPlayerCharacterHash, &[player_index()]) }[0] as u32 == super::JASON,
-        });
+        // SAFETY: as above.
+        let jason = unsafe { natives::call(N::GetPlayerCharacterHash, &[player_index()]) }[0] as u32 == super::JASON;
+        let (wants, commands) = super::exchange(Report { in_vehicle: vehicle.is_some(), jason });
         unsafe {
             self.hold(&wants, me, vehicle);
             for command in commands {
-                self.run(command, &wants, me, vehicle, frame);
+                self.run(command, &wants, me, vehicle, jason, frame);
+            }
+            // The swap's steps run on the main story's script ([`story_visit`]);
+            // here it is only given up if that script never comes.
+            if let Some(job) = &self.garage
+                && super::garage::overdue(job)
+            {
+                self.set_garage(None);
             }
             self.land(frame);
             self.finish_creation(frame, block, &wants, me);
             self.keep_preview(frame, &wants, me);
             self.start_creation(frame, block);
+        }
+    }
+
+    /// The garage swap under way (`None`: none), and whether the main
+    /// story's script is waited for.
+    fn set_garage(&mut self, job: Option<super::garage::Job>) {
+        GARAGE_WAITING.store(job.is_some(), Ordering::Relaxed);
+        self.garage = job;
+    }
+
+    /// A step of the garage swap, on the main story's script.
+    ///
+    /// # Safety
+    /// As [`Game::tick`], the script running the main story's.
+    unsafe fn step_garage(&mut self, block: usize) {
+        let Some(job) = self.garage.as_mut() else {
+            GARAGE_WAITING.store(false, Ordering::Relaxed);
+            return;
+        };
+        if !super::garage::due(job) {
+            return;
+        }
+        // SAFETY: (all calls below) as this function's.
+        let me = unsafe { player_ped() };
+        let vehicle = if me.is_null() || unsafe { !exists(me) } { None } else { unsafe { vehicle_of(me) } };
+        // SAFETY: as above.
+        let jason = unsafe { natives::call(N::GetPlayerCharacterHash, &[player_index()]) }[0] as u32 == super::JASON;
+        // SAFETY: as above.
+        if unsafe { super::garage::step(job, block, vehicle, jason) } != super::garage::Outcome::Waiting {
+            self.set_garage(None);
         }
     }
 
@@ -451,7 +545,7 @@ impl Game {
     ///
     /// # Safety
     /// As [`Game::tick`].
-    unsafe fn run(&mut self, command: Command, wants: &Wants, me: Ent, vehicle: Option<Ent>, frame: u32) {
+    unsafe fn run(&mut self, command: Command, wants: &Wants, me: Ent, vehicle: Option<Ent>, jason: bool, frame: u32) {
         let need_vehicle = || {
             if vehicle.is_none() {
                 super::status("Get in a vehicle first");
@@ -558,7 +652,11 @@ impl Game {
                         super::status("Teleported");
                     }
                 }
-                Command::GarageSwap => super::garage::start(me, vehicle),
+                Command::GarageSwap => {
+                    if self.garage.is_none() {
+                        self.set_garage(super::garage::start(vehicle, jason));
+                    }
+                }
             }
         }
     }

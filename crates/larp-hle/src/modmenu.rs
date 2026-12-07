@@ -17,9 +17,14 @@
 //!   mode and deletion.
 //! - World: hour, frozen time, weather, game speed, traffic and pedestrians.
 //! - Teleport: to the map's waypoint, and positions saved for the session.
+//! - Jason's garage: the car the player is in made Jason's personal vehicle
+//!   through the story's own scripts ([`garage`], [`script`]), after a
+//!   second press to confirm; its steps run on the main story's script,
+//!   which owns the garage.
 //!
-//! Off with `LARP_MODMENU=0`. The menu changes nothing in the saves by
-//! itself; vehicles it makes are left to the game like any car.
+//! Off with `LARP_MODMENU=0`. The menu never saves the game; vehicles it
+//! makes are left to the game like any car, and a garage swap lasts only if
+//! the player saves afterwards.
 //!
 //! How it reaches the game ([`game`]): the title's `PLAYER_PED_ID` command
 //! is detoured, and on one script thread, once a frame, the menu calls the
@@ -28,8 +33,10 @@
 //! Credits: command ids, addresses and argument layouts from the ScriptHook VI
 //! native database (modpapi/scripthook-vi, CC BY 4.0); the vehicle creation
 //! recipe from vicehook (MIT); the vehicle list from the ScriptHook VI
-//! trainer's `trainer_models.inc` (GPL-3.0-or-later). See
-//! `docs/story-menu.md`.
+//! trainer's `trainer_models.inc`, and the garage swap (its service and
+//! item lookups) and script calls from ScriptHook VI (GPL-3.0-or-later);
+//! variant names from the ScriptHook VI native database's
+//! `vehicle_presets.tsv` (CC BY 4.0). See `docs/story-menu.md`.
 
 mod game;
 mod garage;
@@ -37,6 +44,7 @@ mod menu;
 mod models;
 mod names;
 mod natives;
+mod script;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
@@ -60,6 +68,9 @@ const SAVED_PLACES: usize = 8;
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 /// Whether the preset records are written to the log (`LARP_MODMENU_DUMP=0` turns it off).
 static DUMP_PRESETS: AtomicBool = AtomicBool::new(true);
+/// Whether the garage swap can run: its commands found and the title's
+/// script call as expected (turned off for the run if a script call fails).
+static GARAGE_READY: AtomicBool = AtomicBool::new(false);
 
 /// What the menu holds on, read by the game side each frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -212,6 +223,12 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
         return;
     }
     game::BASE.store(base, Ordering::Relaxed);
+    // SAFETY: the mapped image.
+    let garage = natives::has(natives::N::DecorGetInt) && unsafe { script::usable(base) };
+    GARAGE_READY.store(garage, Ordering::Relaxed);
+    if !garage {
+        tracing::info!("story menu: garage swap not available (its command or the script call is not as expected)");
+    }
     let target = natives::address(natives::N::PlayerPedId);
     // SAFETY: the handler's first instructions are whole, hold no relative
     // operand and no branch targets them (its cold block jumps back past
@@ -478,5 +495,14 @@ mod tests {
         let t = input(&[], 0);
         assert!(t.keys.is_empty());
         INSTALLED.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn preset_names_are_one_a_hash_and_named_from_their_ids() {
+        let names = preset_names();
+        assert_eq!(names.len(), names::PRESET_NAMES.len(), "one name a preset");
+        let police = menu::joaat("VEHICLEPRESET_TEMPESTA_EXCON_POLICE_OCEANBEACH_PRESET1");
+        assert_eq!(names.get(&police), Some(&"Valiant Tempesta (police)"));
+        assert!(names.values().all(|n| !n.trim().is_empty()));
     }
 }
