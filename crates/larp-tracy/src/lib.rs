@@ -30,7 +30,7 @@ pub use tracy_client as __client;
 
 /// Whether this build is a Tracy client: code that gathers figures only for
 /// a plot is put under `if larp_tracy::ON`.
-pub const ON: bool = cfg!(feature = "tracy");
+pub const ON: bool = cfg!(feature = "tracy") || cfg!(feature = "zonetimes");
 
 /// Whether a profiler is connected now (always false without the feature).
 #[inline(always)]
@@ -41,6 +41,9 @@ pub fn connected() -> bool {
     }
     #[cfg(not(feature = "tracy"))]
     {
+        #[cfg(feature = "zonetimes")]
+        return zonetimes::on();
+        #[allow(unreachable_code)]
         false
     }
 }
@@ -96,14 +99,115 @@ pub fn fine() -> bool {
 #[cfg(feature = "tracy")]
 pub type Location = tracy_client::SpanLocation;
 /// A zone's name, file and line ([`location!`]).
-#[cfg(not(feature = "tracy"))]
+#[cfg(all(not(feature = "tracy"), not(feature = "zonetimes")))]
 pub struct Location;
+/// A zone's name, and the time spent in it ([`zonetimes`]).
+#[cfg(all(not(feature = "tracy"), feature = "zonetimes"))]
+pub use zonetimes::Site as Location;
+
+/// Without Tracy: every zone's time and count summed by name, written to
+/// the file `LARP_ZONE_TIMES` names every five seconds (a measuring build,
+/// `larp`'s `zonetimes` feature). Times are inclusive (a zone inside
+/// another counts in both) and summed over every thread.
+#[cfg(all(not(feature = "tracy"), feature = "zonetimes"))]
+pub mod zonetimes {
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::Relaxed};
+    use std::sync::Mutex;
+
+    /// One zone's place: its name and what was spent in it.
+    pub struct Site {
+        name: &'static str,
+        ns: AtomicU64,
+        calls: AtomicU64,
+        listed: AtomicBool,
+    }
+
+    impl Site {
+        pub const fn new(name: &'static str) -> Site {
+            Site { name, ns: AtomicU64::new(0), calls: AtomicU64::new(0), listed: AtomicBool::new(false) }
+        }
+        pub(crate) fn add(&'static self, ns: u64) {
+            self.ns.fetch_add(ns, Relaxed);
+            self.calls.fetch_add(1, Relaxed);
+            if !self.listed.swap(true, Relaxed) {
+                SITES.lock().unwrap_or_else(|e| e.into_inner()).push(self);
+            }
+        }
+    }
+
+    static SITES: Mutex<Vec<&'static Site>> = Mutex::new(Vec::new());
+
+    /// Whether zones are timed (`LARP_ZONE_TIMES` set; read once, and the
+    /// writer started then).
+    #[inline(always)]
+    pub(crate) fn on() -> bool {
+        // 0: not read yet, 1: off, 2: on.
+        static ON: AtomicU8 = AtomicU8::new(0);
+        match ON.load(Relaxed) {
+            0 => {
+                let path = std::env::var_os("LARP_ZONE_TIMES");
+                let on = path.is_some();
+                if ON.compare_exchange(0, if on { 2 } else { 1 }, Relaxed, Relaxed).is_ok() {
+                    if let Some(path) = path {
+                        let _ = std::thread::Builder::new().name("larp: zone times".into()).spawn(move || write(path.into()));
+                    }
+                }
+                on
+            }
+            v => v == 2,
+        }
+    }
+
+    fn write(path: std::path::PathBuf) {
+        use std::io::Write;
+        let started = std::time::Instant::now();
+        let mut last: std::collections::HashMap<&'static str, (u64, u64)> = std::collections::HashMap::new();
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            let sites: Vec<&'static Site> = SITES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let mut rows: Vec<(&'static str, u64, u64)> = Vec::new();
+            for s in sites {
+                let (ns, calls) = (s.ns.load(Relaxed), s.calls.load(Relaxed));
+                let before = last.insert(s.name, (ns, calls)).unwrap_or((0, 0));
+                // Several sites may share a name: summed below.
+                rows.push((s.name, ns - before.0.min(ns), calls - before.1.min(calls)));
+            }
+            let mut by: std::collections::BTreeMap<&'static str, (u64, u64)> = std::collections::BTreeMap::new();
+            for (name, ns, calls) in rows {
+                let e = by.entry(name).or_default();
+                e.0 += ns;
+                e.1 += calls;
+            }
+            let mut by: Vec<_> = by.into_iter().filter(|r| r.1.1 > 0).collect();
+            by.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+            let mut text = format!("t={:.0}s", started.elapsed().as_secs_f64());
+            for (name, (ns, calls)) in by.iter().take(60) {
+                text.push_str(&format!("\n  {:9.2} ms/s {:9.1} calls/s  {name}", *ns as f64 / 5e6, *calls as f64 / 5.0));
+            }
+            text.push('\n');
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                let _ = f.write_all(text.as_bytes());
+            }
+        }
+    }
+}
 
 /// A timed zone: from its making to its drop, on the thread that made it.
 #[must_use = "a zone ends when it is dropped"]
 pub struct Zone {
     #[cfg(feature = "tracy")]
     span: Option<tracy_client::Span>,
+    #[cfg(all(not(feature = "tracy"), feature = "zonetimes"))]
+    timed: Option<(&'static Location, std::time::Instant)>,
+}
+
+#[cfg(all(not(feature = "tracy"), feature = "zonetimes"))]
+impl Drop for Zone {
+    fn drop(&mut self) {
+        if let Some((site, began)) = self.timed.take() {
+            site.add(began.elapsed().as_nanos() as u64);
+        }
+    }
 }
 
 impl Zone {
@@ -113,6 +217,8 @@ impl Zone {
         Zone {
             #[cfg(feature = "tracy")]
             span: None,
+            #[cfg(all(not(feature = "tracy"), feature = "zonetimes"))]
+            timed: None,
         }
     }
 
@@ -126,6 +232,10 @@ impl Zone {
                     span: tracy_client::Client::running().map(|c| c.span(location, 0)),
                 };
             }
+        }
+        #[cfg(all(not(feature = "tracy"), feature = "zonetimes"))]
+        if zonetimes::on() {
+            return Zone { timed: Some((location, std::time::Instant::now())) };
         }
         let _ = location;
         Zone::off()
@@ -243,12 +353,21 @@ macro_rules! location {
     };
 }
 /// A `&'static Location` for a zone named `$name` (a string literal).
-#[cfg(not(feature = "tracy"))]
+#[cfg(all(not(feature = "tracy"), not(feature = "zonetimes")))]
 #[macro_export]
 macro_rules! location {
     ($name:literal) => {
         &$crate::Location
     };
+}
+/// A `&'static Location` for a zone named `$name` (a string literal).
+#[cfg(all(not(feature = "tracy"), feature = "zonetimes"))]
+#[macro_export]
+macro_rules! location {
+    ($name:literal) => {{
+        static SITE: $crate::Location = $crate::Location::new($name);
+        &SITE
+    }};
 }
 
 /// A [`Zone`] named `$name`, with an optional text in `format!` form,
@@ -267,7 +386,22 @@ macro_rules! zone {
 }
 /// A [`Zone`] named `$name`, with an optional text in `format!` form,
 /// recorded while a profiler is connected.
-#[cfg(not(feature = "tracy"))]
+#[cfg(all(not(feature = "tracy"), feature = "zonetimes"))]
+#[macro_export]
+macro_rules! zone {
+    ($name:literal) => {
+        $crate::Zone::at($crate::location!($name))
+    };
+    ($name:literal, $($text:tt)+) => {{
+        if false {
+            $crate::__unused(format_args!($($text)+));
+        }
+        $crate::Zone::at($crate::location!($name))
+    }};
+}
+/// A [`Zone`] named `$name`, with an optional text in `format!` form,
+/// recorded while a profiler is connected.
+#[cfg(all(not(feature = "tracy"), not(feature = "zonetimes")))]
 #[macro_export]
 macro_rules! zone {
     ($name:literal) => {
