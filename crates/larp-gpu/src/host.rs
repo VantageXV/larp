@@ -2329,7 +2329,8 @@ fn pin_driver_background(processors: u32) {
                     tracing::info!(
                         threads = pinned.len(),
                         processors = format_args!("{mask:#x}"),
-                        "driver background work (LARP_DRIVER_BACKGROUND=pin): its threads kept to the last core"
+                        pinned = processors > 0,
+                        "driver background work (LARP_DRIVER_BACKGROUND): its threads found, kept to those processors if pinned"
                     );
                 }
             }
@@ -2348,7 +2349,7 @@ fn pin_driver_background(processors: u32) {
                         in_play_from_blob_ms = format_args!("{:.0}", in_play_blob.total_ms),
                         in_play_compiled = in_play_compiled.n,
                         cpu_s = format_args!("{:.1}", (total - last_total.min(total)) as f64 / 1e7),
-                        "driver background work (LARP_DRIVER_BACKGROUND=pin): CPU time its threads took in the last minute"
+                        "driver background work (LARP_DRIVER_BACKGROUND): CPU time its threads took in the last minute"
                     );
                 }
                 last_total = total;
