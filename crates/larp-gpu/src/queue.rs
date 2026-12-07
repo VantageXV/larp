@@ -439,9 +439,29 @@ pub(crate) fn flush_async_if_external() {
     }
 }
 
+/// `LARP_QUEUE_PRIORITY=above|highest` (unset or `normal`: left as made):
+/// the priority of `larp-queue`, which prepares and sends every submission
+/// while the title's own threads may run above normal.
+fn queue_priority() -> Option<i32> {
+    match std::env::var("LARP_QUEUE_PRIORITY").ok()?.trim().to_ascii_lowercase().as_str() {
+        "above" | "above_normal" | "1" => Some(1),
+        "highest" | "2" => Some(2),
+        _ => None,
+    }
+}
+
 fn async_queue_worker() {
     ON_ASYNC_WORKER.set(true);
     crate::host::frame_thread();
+    if let Some(priority) = queue_priority() {
+        #[cfg(windows)]
+        // SAFETY: a plain call on this thread.
+        unsafe {
+            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY};
+            let set = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(priority));
+            tracing::info!(priority, ok = set.is_ok(), "queues: larp-queue priority (LARP_QUEUE_PRIORITY)");
+        }
+    }
     loop {
         let (seq, tracks_work, op) = {
             let mut st = lock(&ASYNC_STATE);
