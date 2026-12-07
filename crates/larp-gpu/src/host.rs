@@ -1734,12 +1734,16 @@ pub(crate) fn driver_background_after_load() {
         return;
     };
     let asked = asked.trim().to_ascii_lowercase();
-    if !matches!(asked.as_str(), "commit" | "off") {
+    if !matches!(asked.as_str(), "commit" | "off" | "pin") {
         return;
     }
     // Once: the title may build its render phases again.
     static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if ONCE.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    if asked == "pin" {
+        pin_driver_background();
         return;
     }
     let Some(host) = host() else {
@@ -1759,7 +1763,7 @@ pub(crate) fn driver_background_after_load() {
                 None,
             )
         };
-        tracing::info!(ok = r.is_ok(), "driver background work (LARP_DRIVER_BACKGROUND): off from now on");
+        tracing::info!(result = ?r, "driver background work (LARP_DRIVER_BACKGROUND): off from now on");
     };
     if asked == "off" {
         off(&device);
@@ -1799,6 +1803,97 @@ pub(crate) fn driver_background_after_load() {
     });
     if spawned.is_err() {
         tracing::warn!("driver background work (LARP_DRIVER_BACKGROUND): no thread to wait on, left as it is");
+    }
+}
+
+/// `LARP_DRIVER_BACKGROUND=pin`: the runtime's "D3D Background Thread"s kept
+/// to the last two logical processors (one core and its twin), looked for
+/// every 5 s. They run at idle priority already, but a core's twin busy
+/// with them slows the thread on the core, and they kept two to three of
+/// eight cores so for minutes in play. (Asking the runtime itself,
+/// `SetBackgroundProcessingMode`, is refused outside Windows' developer
+/// mode.) The work is the same, only slower to end.
+fn pin_driver_background() {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, LocalFree};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentProcessId, GetProcessAffinityMask, GetThreadDescription, OpenThread,
+        SetThreadAffinityMask, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_INFORMATION,
+    };
+    let (mut process, mut system) = (0usize, 0usize);
+    // SAFETY: our own process; two out values.
+    unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) };
+    let mut mask = 0usize;
+    for bit in (0..usize::BITS).rev() {
+        if process & (1 << bit) != 0 && mask.count_ones() < 2 {
+            mask |= 1 << bit;
+        }
+    }
+    if mask == 0 || mask == process {
+        tracing::info!(process = format_args!("{process:#x}"), "driver background work (LARP_DRIVER_BACKGROUND=pin): too few processors, left as it is");
+        return;
+    }
+    let name_of = |thread| {
+        let mut name = std::ptr::null_mut();
+        // SAFETY: the system allocates the string; it is freed below.
+        unsafe {
+            if GetThreadDescription(thread, &mut name) < 0 || name.is_null() {
+                return String::new();
+            }
+            let len = (0..).take_while(|&i| *name.add(i) != 0).count();
+            let text = String::from_utf16_lossy(std::slice::from_raw_parts(name, len));
+            LocalFree(name.cast());
+            text
+        }
+    };
+    let spawned = std::thread::Builder::new().name("larp-driver-background".into()).spawn(move || {
+        let mut pinned = std::collections::HashSet::new();
+        // SAFETY: no arguments.
+        let pid = unsafe { GetCurrentProcessId() };
+        loop {
+            // SAFETY: a snapshot of the system's threads, closed below.
+            let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+            if snapshot != INVALID_HANDLE_VALUE {
+                let mut entry = THREADENTRY32 { dwSize: size_of::<THREADENTRY32>() as u32, ..Default::default() };
+                let before = pinned.len();
+                // SAFETY: a live snapshot and a sized entry.
+                let mut more = unsafe { Thread32First(snapshot, &mut entry) } != 0;
+                while more {
+                    let id = entry.th32ThreadID;
+                    if entry.th32OwnerProcessID == pid && !pinned.contains(&id) {
+                        // SAFETY: a thread of our own process.
+                        let thread = unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_INFORMATION, 0, id) };
+                        if !thread.is_null() {
+                            if name_of(thread).starts_with("D3D Background Thread") {
+                                // SAFETY: an open thread of ours.
+                                if unsafe { SetThreadAffinityMask(thread, mask) } != 0 {
+                                    pinned.insert(id);
+                                }
+                            }
+                            // SAFETY: we opened it.
+                            unsafe { CloseHandle(thread) };
+                        }
+                    }
+                    // SAFETY: as above.
+                    more = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
+                }
+                // SAFETY: we made it.
+                unsafe { CloseHandle(snapshot) };
+                if pinned.len() != before {
+                    tracing::info!(
+                        threads = pinned.len(),
+                        processors = format_args!("{mask:#x}"),
+                        "driver background work (LARP_DRIVER_BACKGROUND=pin): its threads kept to the last core"
+                    );
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        }
+    });
+    if spawned.is_err() {
+        tracing::warn!("driver background work (LARP_DRIVER_BACKGROUND=pin): no thread to look for them, left as it is");
     }
 }
 
