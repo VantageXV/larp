@@ -86,6 +86,10 @@ static BROKEN: AtomicBool = AtomicBool::new(false);
 /// Set while a garage swap waits for the main story's script, which runs
 /// its steps ([`story_visit`]) on whichever OS thread runs that script.
 static GARAGE_WAITING: AtomicBool = AtomicBool::new(false);
+/// The scripts (root program name hashes) that called in while a garage
+/// swap waited, logged if the main story's never did.
+static SEEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+const MOST_SEEN: usize = 32;
 /// Frames a thread may skip before another takes the work over.
 const ELECTION_FRAMES: u32 = 120;
 
@@ -236,6 +240,13 @@ unsafe fn story_visit() {
     // SAFETY: the calling thread's block, and the script running on it.
     let story = unsafe { super::script::running(block).and_then(|t| super::script::root_name(t)) };
     if story != Some(super::garage::MAIN_STORY) {
+        if let Some(name) = story
+            && let Ok(mut seen) = SEEN.try_lock()
+            && seen.len() < MOST_SEEN
+            && !seen.contains(&name)
+        {
+            seen.push(name);
+        }
         return;
     }
     // Busy on another OS thread (the frame's work): the next visit does it.
@@ -418,6 +429,9 @@ impl Game {
             if let Some(job) = &self.garage
                 && super::garage::overdue(job)
             {
+                let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                let seen: Vec<String> = seen.iter().map(|h| format!("{h:#010x}")).collect();
+                tracing::info!(?seen, "story menu: scripts that called in while the garage swap waited");
                 self.set_garage(None);
             }
             self.land(frame);
@@ -430,6 +444,9 @@ impl Game {
     /// The garage swap under way (`None`: none), and whether the main
     /// story's script is waited for.
     fn set_garage(&mut self, job: Option<super::garage::Job>) {
+        if job.is_some() {
+            SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         GARAGE_WAITING.store(job.is_some(), Ordering::Relaxed);
         self.garage = job;
     }
