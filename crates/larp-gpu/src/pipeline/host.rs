@@ -841,6 +841,14 @@ impl HostPipeline {
                 None
             }
         };
+        // The blobs' names take the static samplers' places as well
+        // (`super::samplers`: NVIDIA on Windows only, empty under Wine); the
+        // root signature made stays `root_blob`.
+        let name_blob: std::borrow::Cow<'_, [u8]> = if places.is_empty() {
+            std::borrow::Cow::Borrowed(&root_blob[..])
+        } else {
+            std::borrow::Cow::Owned([&root_blob[..], &places[..]].concat())
+        };
         let code_slice = |i: usize| -> &[u8] {
             stages
                 .get(i)

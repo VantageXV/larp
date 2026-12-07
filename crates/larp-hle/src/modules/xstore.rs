@@ -91,14 +91,49 @@ extern "system" fn associated_products_async(
     offline(block, "associated products")
 }
 
-/// The user owns no add-ons: an empty query.
+/// Whether an add-on (durable) with this store id counts as owned:
+/// `LARP_OWNED_ADDONS=all`, or a comma-separated list of store ids.
+fn addon_owned(store_id: &str) -> bool {
+    static OWNED: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    let owned = OWNED.get_or_init(|| {
+        let v = std::env::var("LARP_OWNED_ADDONS").unwrap_or_default();
+        let v = v.trim();
+        if v.is_empty() || v == "0" || v.eq_ignore_ascii_case("none") {
+            return Some(Vec::new());
+        }
+        if v.eq_ignore_ascii_case("all") || v == "1" {
+            return None;
+        }
+        Some(v.split(',').map(|s| s.trim().to_ascii_uppercase()).filter(|s| !s.is_empty()).collect())
+    });
+    match owned {
+        None => true,
+        Some(ids) => ids.iter().any(|i| *i == store_id.trim().to_ascii_uppercase()),
+    }
+}
+
+/// Logs each distinct store question once at info (which add-on ids the
+/// title asks about, and the answer).
+fn note_once(what: &str, id: &str, answer: bool) {
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let key = format!("{what} {id}");
+    let Ok(mut seen) = SEEN.lock() else { return };
+    if !seen.contains(&key) {
+        seen.push(key);
+        tracing::info!(what, store_id = id, owned = answer, "store: the title asks");
+    }
+}
+
+/// The user's add-ons as a product query: empty (each add-on's licence is
+/// answered by store id instead, see `license_for_durables_async`).
 extern "system" fn entitled_products_async(
     _: This,
     _: Handle,
-    _kinds: u32,
+    kinds: u32,
     _per_page: u32,
     block: *mut AsyncBlock,
 ) -> HRESULT {
+    note_once("entitled products of kinds", &format!("{kinds:#x}"), false);
     xasync::finished_with(
         block,
         (&raw const QUERY_CALL).cast(),
@@ -140,7 +175,11 @@ extern "system" fn license_for_package_async(
     package: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let ours = text(package).is_some_and(|p| p == xpackage::identifier());
+    let id = text(package).unwrap_or_default();
+    let ours = id == xpackage::identifier();
+    if !ours {
+        note_once("package licence", &id, false);
+    }
     license_for(ours, block)
 }
 /// The store ids of the add-ons the user owns, as `LARP_OWNED` names them:

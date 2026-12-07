@@ -1915,7 +1915,10 @@ impl HostHeap {
         }
         let stripe = &self.made_locks[self.stripes.at(index)].0;
         #[cfg(not(feature = "diagnostics"))]
-        let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
+        let _made_guard = {
+            let _wait = for_draw.then(|| crate::framewaits::made_in_frame(crate::framewaits::Made::StripeWait));
+            stripe.lock().unwrap_or_else(|e| e.into_inner())
+        };
         // For a draw, the wait is timed only when another thread holds
         // the lock.
         #[cfg(feature = "diagnostics")]
@@ -2125,6 +2128,11 @@ impl HostHeap {
                 }
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
+            // A buffer view left for a draw: made ahead of it
+            // (`crate::heapahead`, `LARP_HEAP_AHEAD=1`).
+            if !for_draw && view.is_buffer() && !self.sampler {
+                crate::heapahead::push(handle);
+            }
             if !self.sampler {
                 self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
             }
@@ -3261,7 +3269,10 @@ fn buffer_srv_on(
         () if stride > 0 => u64::from(stride),
         () => crate::resource::element(desc.Format.0 as u32).map_or(0, |e| e.0),
     };
-    crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at);
+    {
+        let _call = crate::framewaits::made_in_frame(crate::framewaits::Made::ViewCall);
+        crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at);
+    }
     #[cfg(feature = "diagnostics")]
     made_how(
         false,
@@ -3367,11 +3378,13 @@ fn buffer_uav(
         return None;
     }
     let host = host()?;
+    let call = crate::framewaits::made_in_frame(crate::framewaits::Made::ViewCall);
     // SAFETY: a live buffer and a slot of our heap.
     unsafe {
         host.device
             .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), at)
     };
+    drop(call);
     crate::shows::wrote(at, Some(&shadow.buffer), "as an unordered buffer view");
     #[cfg(feature = "diagnostics")]
     made_how(
@@ -3643,6 +3656,7 @@ fn constant_bytes(size: u32) -> u32 {
 /// entry in its heap's table of shifts must say ([`HostHeap::set_shift`]);
 /// or `None` if it cannot.
 pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
+    let _made = crate::framewaits::made_in_frame(crate::framewaits::Made::View);
     let host = host()?;
     let device = &host.device;
     match view {
@@ -3660,6 +3674,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                 BufferLocation: gpu,
                 SizeInBytes: constant_bytes(size),
             };
+            let _call = crate::framewaits::made_in_frame(crate::framewaits::Made::ViewCall);
             // SAFETY: a slot of our heap; the range lies in the host copy.
             unsafe { device.CreateConstantBufferView(Some(&desc), at) };
             crate::shows::wrote(at, Some(&shadow.buffer), "as a constant view");
@@ -3702,6 +3717,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                 {
                     return None;
                 }
+                let _call = crate::framewaits::made_in_frame(crate::framewaits::Made::ViewCall);
                 // SAFETY: a live texture and a slot of our heap.
                 unsafe {
                     device.CreateShaderResourceView(
@@ -3769,6 +3785,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             {
                 return None;
             }
+            let _call = crate::framewaits::made_in_frame(crate::framewaits::Made::ViewCall);
             // SAFETY: a live texture and a slot of our heap.
             unsafe {
                 device.CreateUnorderedAccessView(
@@ -3880,6 +3897,7 @@ fn make_event_found(
         crate::nullviews::made(crate::nullviews::REFUSED);
         return None;
     };
+    let _made = crate::framewaits::made_in_frame(crate::framewaits::Made::View);
     let mut desc = srv_desc(&words);
     if !fits(texture, Some(&mut desc.Format), false, &[]) || !in_texture(texture, &view_words(&desc), 4, false) {
         #[cfg(feature = "diagnostics")]
@@ -3888,8 +3906,11 @@ fn make_event_found(
     }
     #[cfg(feature = "diagnostics")]
     crate::nullviews::made(if hosted.ready() { 0 } else { crate::nullviews::NOT_FILLED });
-    // SAFETY: a live texture and a slot of our heap.
-    unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
+    {
+        let _call = crate::framewaits::made_in_frame(crate::framewaits::Made::ViewCall);
+        // SAFETY: a live texture and a slot of our heap.
+        unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
+    }
     crate::shows::wrote(at, Some(texture), "as a view of a placed texture");
     Some((Some(texture.clone()), hosted))
 }

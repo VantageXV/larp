@@ -249,6 +249,12 @@ fn mirror_range(dst: u64, count: u32, step: u64, by: host::By) {
     }
 }
 
+/// Makes the host slot at `handle` as a draw that reads it would
+/// (`crate::heapahead`: a buffer view the title wrote, made ahead).
+pub(crate) fn mirror_for_draw(handle: u64) {
+    mirror(handle, host::By::Draw);
+}
+
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap.
 fn mirror(handle: u64, by: host::By) {
@@ -1358,8 +1364,48 @@ pub(crate) fn make_waiting() {
 }
 
 fn record(handle: u64, view: View) {
+    copy_ahead(&view);
     if write_record(handle, view) {
         mirror(handle, host::By::Write);
+    }
+}
+
+/// The title memory a buffer view reads, as its host slot's making asks
+/// for its copy (`host::make`), handed to `crate::copyahead`: the copy's
+/// buffer is made ahead of that first use.
+fn copy_ahead(view: &View) {
+    const BUFFER: u32 = 1;
+    match view {
+        &View::Constant(address, size) => crate::copyahead::asked(address, || Some((address, u64::from(size)))),
+        View::Shader(r, Some(_)) | View::Unordered(r, _, Some(_)) if *r != 0 => {
+            if let Some((data, len)) = crate::resource::buffer_bytes(*r as This) {
+                crate::copyahead::asked(data as u64, || Some((data as u64, len)));
+            }
+        }
+        // (The extent, which reads the table, only for the first write
+        // of a page in the window.)
+        View::Placed(_, resource, desc) if resource[0] == BUFFER => {
+            let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            crate::copyahead::asked(base, || host::buffer_extent(view));
+        }
+        _ => {}
+    }
+}
+
+/// The title memory a buffer shader or unordered view reads, as its host
+/// slot's making asks for its copy (`host::make`: `buffer_srv` and
+/// `buffer_uav` of the buffer's bytes, the extent of a placed buffer's
+/// view); none for any other view (constant views are asked for by the
+/// table's own path). For `crate::prestage`: the copy made there first.
+pub(crate) fn copy_range(view: &View) -> Option<(u64, u64)> {
+    const BUFFER: u32 = 1;
+    match view {
+        View::Shader(r, Some(_)) | View::Unordered(r, _, Some(_)) if *r != 0 => {
+            let (data, len) = crate::resource::buffer_bytes(*r as This)?;
+            Some((data as u64, len))
+        }
+        View::Placed(_, resource, _) if resource[0] == BUFFER => host::buffer_extent(view),
+        _ => None,
     }
 }
 
@@ -1913,6 +1959,7 @@ fn placed_record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
+    copy_ahead(&view);
     let host = view.clone();
     let [i, generation] = words_for(view);
     let carried = stage::carry(&host, i, generation);
@@ -1951,7 +1998,7 @@ pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], 
 pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
     let _zone = larp_tracy::zone_fine!("views: the title copies views");
     let step = u64::from(increment(kind).unwrap_or(0));
-    if dst == 0 || src == 0 {
+    if count == 0 || step == 0 || dst == 0 || src == 0 {
         return;
     }
     let len = u64::from(count) * step;
@@ -1989,32 +2036,25 @@ pub(crate) extern "system" fn copy(
     let Some(step) = increment(kind) else {
         return;
     };
-    // Each range as (start, count); a null size array means one descriptor
-    // per range.
-    let ranges = |n: u32, starts: *const u64, sizes: *const u32| -> Vec<(u64, u32)> {
-        (0..n as usize)
-            .map(|i| {
-                // SAFETY: the title passes `n` starts and sizes (or null sizes).
-                unsafe {
-                    (
-                        *starts.add(i),
-                        if sizes.is_null() { 1 } else { *sizes.add(i) },
-                    )
-                }
-            })
-            .collect()
-    };
-    if dst_starts.is_null() || src_starts.is_null() {
+    if dst_starts.is_null() || src_starts.is_null() || dst_ranges == 0 || src_ranges == 0 {
         return;
     }
-    let src = ranges(src_ranges, src_starts, src_sizes);
-    let mut dst = ranges(dst_ranges, dst_starts, dst_sizes).into_iter();
-    let (mut to, mut room) = dst.next().unwrap_or((0, 0));
-    for (mut from, mut left) in src {
+    let range_at = |starts: *const u64, sizes: *const u32, i: usize| -> (u64, u32) {
+        // SAFETY: the title passes `n` starts and sizes (or null sizes meaning 1 each).
+        unsafe { (*starts.add(i), if sizes.is_null() { 1 } else { *sizes.add(i) }) }
+    };
+    let mut di = 0usize;
+    let (mut to, mut room) = range_at(dst_starts, dst_sizes, 0);
+    di += 1;
+    for si in 0..src_ranges as usize {
+        let (mut from, mut left) = range_at(src_starts, src_sizes, si);
         while left > 0 {
             while room == 0 {
-                let Some(next) = dst.next() else { return };
-                (to, room) = next;
+                if di >= dst_ranges as usize {
+                    return;
+                }
+                (to, room) = range_at(dst_starts, dst_sizes, di);
+                di += 1;
             }
             let n = left.min(room);
             copy_simple(std::ptr::null(), n, to, from, kind);
@@ -2319,5 +2359,132 @@ mod tests {
         let views = VIEWS.read().unwrap();
         assert_eq!(views.list.iter().filter(|(x, _)| *x == v).count(), 1);
         assert_eq!(views.index.get(&v), Some(&words[0][0]));
+    }
+
+    #[test]
+    fn views_rwlock_read_first_words_for_and_view_at_roundtrip() {
+        use super::{View, view_at, words_for};
+
+        // A table-backed View (e.g. Sampler) goes through VIEWS RwLock read-first path.
+        let mut raw = [0u32; 13];
+        raw[0] = 0x55AA_1234;
+        raw[12] = 0x7788_99AA;
+        let v = View::Sampler(raw);
+        let [i, generation] = words_for(v.clone());
+        // Second call hits the read-first fast path and returns the exact same slot/gen.
+        assert_eq!(words_for(v.clone()), [i, generation]);
+        assert_eq!(view_at(i, generation), Some(v));
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_views_rwlock_vs_mutex_multithreaded() {
+        use std::hint::black_box;
+        use std::sync::{Arc, Barrier, Mutex, RwLock};
+        use std::time::Instant;
+        use super::{View, view_at, words_for};
+
+        const THREADS: usize = 8;
+        const ITERS: usize = 250_000;
+
+        // Populate 64 table-backed views.
+        let keys: Vec<[u32; 2]> = (0..64u32)
+            .map(|k| {
+                let mut raw = [0u32; 13];
+                raw[0] = 0xBEEF_0000 | k;
+                words_for(View::Sampler(raw))
+            })
+            .collect();
+        let keys = Arc::new(keys);
+
+        // Simulated Mutex<Vec<(View, u32)>> baseline.
+        let mut base_vec = Vec::new();
+        for k in 0..64u32 {
+            let mut raw = [0u32; 13];
+            raw[0] = 0xBEEF_0000 | k;
+            base_vec.push((View::Sampler(raw), 1u32));
+        }
+        let old_lock = Arc::new(Mutex::new(base_vec.clone()));
+        let new_lock = Arc::new(RwLock::new(base_vec));
+
+        let b = Arc::new(Barrier::new(THREADS));
+        let t0 = Instant::now();
+        let hs: Vec<_> = (0..THREADS)
+            .map(|tid| {
+                let l = old_lock.clone();
+                let b = b.clone();
+                std::thread::spawn(move || {
+                    b.wait();
+                    let mut sum = 0u32;
+                    for i in 0..ITERS {
+                        let idx = (i + tid) & 63;
+                        let g = l.lock().unwrap();
+                        if let (View::Sampler(r), 1) = &g[idx] {
+                            sum = sum.wrapping_add(r[0]);
+                        }
+                    }
+                    black_box(sum);
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let b = Arc::new(Barrier::new(THREADS));
+        let t0 = Instant::now();
+        let hs: Vec<_> = (0..THREADS)
+            .map(|tid| {
+                let l = new_lock.clone();
+                let b = b.clone();
+                std::thread::spawn(move || {
+                    b.wait();
+                    let mut sum = 0u32;
+                    for i in 0..ITERS {
+                        let idx = (i + tid) & 63;
+                        let g = l.read().unwrap();
+                        if let (View::Sampler(r), 1) = &g[idx] {
+                            sum = sum.wrapping_add(r[0]);
+                        }
+                    }
+                    black_box(sum);
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        let new_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // Also exercise actual `view_at` across 8 threads.
+        let b = Arc::new(Barrier::new(THREADS));
+        let t0 = Instant::now();
+        let hs: Vec<_> = (0..THREADS)
+            .map(|tid| {
+                let keys = keys.clone();
+                let b = b.clone();
+                std::thread::spawn(move || {
+                    b.wait();
+                    let mut sum = 0u32;
+                    for i in 0..ITERS {
+                        let [idx, generation] = keys[(i + tid) & 63];
+                        if let Some(View::Sampler(r)) = view_at(idx, generation) {
+                            sum = sum.wrapping_add(r[0]);
+                        }
+                    }
+                    black_box(sum);
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        let actual_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        eprintln!(
+            "VIEWS lookup (8t x {ITERS}): Mutex {old_ms:.2} ms -> RwLock {new_ms:.2} ms ({:.1}x); live view_at: {actual_ms:.2} ms",
+            old_ms / new_ms.max(0.001)
+        );
     }
 }

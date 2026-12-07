@@ -1617,6 +1617,80 @@ pub(crate) fn take(r: &Record, live: &Live) -> Got {
     }
 }
 
+/// Makes the kept view of record `r` (a table entry's view of the title's
+/// heap) if none answers for it, as [`take`] makes it at a bind, from any
+/// thread and for no list (`crate::prestage`: a bind's views made on a
+/// pool before its own walk takes them, found then). Records of other
+/// kinds (placed views, which may be of per-frame memory in a thread's own
+/// set, and mip handles) are left to the bind. Whether it is staged now.
+pub(crate) fn prestage(r: &Record) -> Prestaged {
+    let got = match r.generation >> KIND_SHIFT {
+        0 => take_kept(r.i, r.generation),
+        // A placed view whose record carries its entry of the placed table
+        // (a placed texture's, a streamed buffer piece's): kept by the
+        // entry, made as `take_entry` makes it. Not one carrying a slot of
+        // a set (per-frame memory: the binding thread's own set), nor one
+        // named by its words (`take_placed`: per-frame memory, or kept by
+        // address after the binding thread's look at its own set).
+        PLACED if carried(r).is_none() => match take_entry_with(r, true, false) {
+            Some(got) => got,
+            // By its words: kept by address where it lies outside the
+            // graphics heap's runs, where no thread's set has views
+            // (`take_placed` would find none in the binding thread's set
+            // and go on to the same view).
+            None => match super::placed_address(r.i, r.generation) {
+                Some(address) if in_graphics_heap(address) => return Prestaged::Placed,
+                _ => take_placed_shared(r.i, r.generation, u64::from(r.generation) << 32 | u64::from(r.i), true),
+            },
+        },
+        PLACED => return Prestaged::Placed,
+        _ => return Prestaged::Kind,
+    };
+    match got {
+        Got::Staged(_) => Prestaged::Staged,
+        Got::Direct(_) => Prestaged::Direct,
+        Got::Other(_) => Prestaged::Other,
+        Got::Refused(_) => Prestaged::Refused,
+        Got::Gone => Prestaged::Gone,
+    }
+}
+
+/// Whether `address` lies in the graphics heap's runs as told now (the
+/// runs kept per thread, as [`Mine::begin`] keeps them).
+fn in_graphics_heap(address: u64) -> bool {
+    thread_local! {
+        static RUNS: std::cell::RefCell<(u64, Vec<(u64, u64)>)> = const { std::cell::RefCell::new((u64::MAX, Vec::new())) };
+    }
+    RUNS.with_borrow_mut(|(told, runs)| {
+        let now = crate::regions::told();
+        if *told != now {
+            *told = now;
+            *runs = crate::regions::graphics_heap();
+        }
+        within(runs, address, address + 1)
+    })
+}
+
+/// What [`prestage`] did with a record.
+#[derive(Clone, Copy)]
+#[repr(usize)]
+pub(crate) enum Prestaged {
+    /// Its view is staged (made here, or found).
+    Staged,
+    /// Past the table, made at a single slot of a list's.
+    Direct,
+    /// A constant view or a sampler.
+    Other,
+    /// Its making was refused (a null view).
+    Refused,
+    /// No view now.
+    Gone,
+    /// A placed view left to the bind (a set's slot, or by its words).
+    Placed,
+    /// A mip handle's, left to the bind.
+    Kind,
+}
+
 /// The staged view record `r` names, if there is one now; none made. For
 /// the list `live`, as [`take`].
 pub(crate) fn find(r: &Record, live: &Live) -> Option<Taken> {
@@ -1784,42 +1858,49 @@ fn take_kept(i: u32, generation: u32) -> Got {
 /// does a table entry's; by the record's words ([`take_placed`]) if it
 /// carries no entry or one that ended.
 fn take_entry(r: &Record, make: bool) -> Got {
+    take_entry_with(r, make, true).unwrap_or(Got::Gone)
+}
+
+/// [`take_entry`]; with `placed` false, `None` where it would take the view
+/// by its words (`take_placed`) instead of by its entry.
+fn take_entry_with(r: &Record, make: bool, placed: bool) -> Option<Got> {
+    let by_words = || placed.then(|| take_placed(r.i, r.generation, make));
     let Some((i, generation)) = carried_entry(r) else {
-        return take_placed(r.i, r.generation, make);
+        return by_words();
     };
     let Some(e) = PLACED_TABLE.made(i) else {
-        return take_placed(r.i, r.generation, make);
+        return by_words();
     };
     let words = u64::from(r.generation) << 32 | u64::from(r.i);
     let now = now();
     if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, Some(words)) {
         touch(&e.used, now);
-        return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
+        return Some(Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false }));
     }
     // Made here, under the entry's lock (once, whoever asks meanwhile).
     let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
     let key = e.key.load(Acquire);
     if let Some(kept) = held.as_ref().filter(|k| kept_answers(k, key, generation, Some(words))) {
         touch(&e.used, now);
-        return Got::Staged(Taken::kept(kept, Found::Table, false));
+        return Some(Got::Staged(Taken::kept(kept, Found::Table, false)));
     }
     // The entry ended since the record was written ([`left`]): the record
     // names its view by its words.
     if e.generation.load(Acquire) != generation {
         drop(held);
         count(N::NamedGone);
-        return take_placed(r.i, r.generation, make);
+        return by_words();
     }
     if !make {
-        return Got::Gone;
+        return Some(Got::Gone);
     }
     let Some(view) = view_at(r.i, r.generation) else {
         count(N::Gone);
-        return Got::Gone;
+        return Some(Got::Gone);
     };
     let kept = match make_kept(view, words) {
         Ok(kept) => kept,
-        Err(got) => return got,
+        Err(got) => return Some(got),
     };
     let mut flags = 0;
     if super::host::is_texture_view(&kept.view) {
@@ -1838,7 +1919,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
             moved_now();
             count(N::MetWhileMade);
             retire(Ended::Kept(kept.clone()));
-            return Got::Staged(Taken::kept(&kept, Found::Table, true));
+            return Some(Got::Staged(Taken::kept(&kept, Found::Table, true)));
         }
         match kept.range {
             Some((start, end)) => ranged.insert(i, generation, start, end),
@@ -1855,7 +1936,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
     if e.generation.load(Acquire) != generation && e.key.compare_exchange(new, 0, AcqRel, Relaxed).is_ok() {
         moved_now();
     }
-    Got::Staged(Taken::kept(&kept, Found::Table, true))
+    Some(Got::Staged(Taken::kept(&kept, Found::Table, true)))
 }
 
 /// Whether `view` is one the list makes itself ([`Got::Other`]).
@@ -1905,6 +1986,12 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
     if let Some(got) = framed {
         return got;
     }
+    take_placed_shared(i, generation, key, make)
+}
+
+/// [`take_placed`]'s look at the views kept across frames by address,
+/// from any thread (`crate::prestage`).
+fn take_placed_shared(i: u32, generation: u32, key: u64, make: bool) -> Got {
     // (A placed texture, or a view that runs past the heap: kept across
     // frames, by address.)
     let now = now();

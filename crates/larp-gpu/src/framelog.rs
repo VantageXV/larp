@@ -83,8 +83,10 @@ fn open() {
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
 /// At each present: `interval_us` the time since the present before (none
-/// for the first).
-pub(crate) fn present(interval_us: Option<u32>) {
+/// for the first), `at` when the title called the present (the row's wall
+/// clock is taken back to it: with `LARP_PRESENT_ASYNC` the row is written
+/// on the submit worker, later than the call).
+pub(crate) fn present(interval_us: Option<u32>, at: std::time::Instant) {
     let frame = PRESENTS.fetch_add(1, Ordering::Relaxed);
     open();
     let mut out = OUT.lock().unwrap_or_else(|e| e.into_inner());
@@ -92,7 +94,10 @@ pub(crate) fn present(interval_us: Option<u32>) {
     let now = counters();
     let d: [u64; 4] = std::array::from_fn(|i| now[i].saturating_sub(out.last[i]));
     out.last = now;
-    let utc_us = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64);
+    let utc_us = std::time::SystemTime::now()
+        .checked_sub(at.elapsed())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_micros() as u64);
     let ms = interval_us.map_or(0.0, |us| f64::from(us) / 1e3);
     let _ = writeln!(out.rows, "{frame},{utc_us},{ms:.3},{:.3},{},{},{}", d[0] as f64 / 1e3, d[1], d[2], d[3]);
 }

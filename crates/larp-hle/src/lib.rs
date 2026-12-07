@@ -59,6 +59,10 @@ pub use larp_gpu::copyback;
 pub use larp_gpu::descriptor::translate_as_host;
 pub use larp_gpu::on_wine;
 pub use larp_gpu::reflex;
+
+/// Set at the title's first in-game tick (`apps/larp` `hooks.rs`): the
+/// loading screen is over. A scripted `every … until world` press stops here.
+pub static WORLD_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub use modules::xmem::alias_pool_pages;
 pub use larp_gpu::title_wc_heap;
 pub use larp_gpu::wcdemand;

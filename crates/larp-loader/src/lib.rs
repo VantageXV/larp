@@ -41,6 +41,9 @@ mod tls_watch;
 pub mod vehicle_notch;
 mod windows;
 
+#[cfg(windows)]
+pub use console_insn::console_insn_counts;
+pub use console_insn::CONSOLE_INSN_KINDS;
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
 };

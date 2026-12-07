@@ -440,6 +440,36 @@ pub(crate) fn removal_note() -> String {
     text
 }
 
+/// For the report of a host C runtime's `abort`: the pipeline creations
+/// running at that moment, the aborting thread's own marked. The list is
+/// only tried: the abort may come while this thread holds it.
+pub(crate) fn abort_note() -> String {
+    use std::fmt::Write;
+    let now = crate::host::now_us();
+    let me = crate::host::thread_id();
+    let Ok(calls) = CALLS.try_lock() else {
+        return format!("pipelines: the list of creations running is busy (thread {me})");
+    };
+    let mut text = String::from("pipelines: ");
+    if calls.is_empty() {
+        text.push_str("no creation running");
+    }
+    // The aborting thread's own creation first: its shaders are the ones the
+    // host's compiler gave up on.
+    let mut sorted: Vec<_> = calls.iter().collect();
+    sorted.sort_by_key(|c| c.0 != me);
+    for (i, (thread, what, name, since)) in sorted.into_iter().enumerate() {
+        let _ = write!(
+            text,
+            "{}{}{what} of {name} running for {:.1} ms on thread {thread}",
+            if i == 0 { "" } else { ", " },
+            if *thread == me { "THIS THREAD'S: " } else { "" },
+            now.saturating_sub(*since) as f64 / 1000.0
+        );
+    }
+    text
+}
+
 /// A pipeline's name on disk: the hash of what its host
 /// description holds.
 pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {

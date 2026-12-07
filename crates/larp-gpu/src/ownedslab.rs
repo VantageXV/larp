@@ -27,7 +27,7 @@
 //! and the heap being filled; a committed buffer each kept the bytes alive.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES,
@@ -162,6 +162,24 @@ static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
     counts: &COUNTS,
     now: None,
 });
+
+/// Whether copies are placed in shared heaps (`LARP_OWNED_SLAB`): `1` on,
+/// `0` off; unset, on only while `LARP_COPY_SUBALLOC` is off. The
+/// suballocator (`crate::suballoc`) already makes the same copies (the GPU's,
+/// under 1 MiB) ranges of chunks made ahead, so with it on this is off and
+/// no copy is handled twice; this is the fallback when it is turned off.
+pub(crate) fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = match std::env::var("LARP_OWNED_SLAB").map(|v| v.trim().to_ascii_lowercase()) {
+            Ok(v) if matches!(v.as_str(), "0" | "off" | "false" | "no") => false,
+            Ok(v) if !v.is_empty() => true,
+            _ => !crate::suballoc::on(),
+        };
+        tracing::info!(on, "owned slab: small host copies of the GPU's memory placed in shared heaps (LARP_OWNED_SLAB)");
+        on
+    })
+}
 
 /// A heap and an offset in it, never placed before, for a buffer of
 /// `size` bytes, and the place to keep with the copy; `None` for a copy to

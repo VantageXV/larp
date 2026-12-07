@@ -16,6 +16,9 @@
 //!         stick <l|r> <x> <y>     -1 to 1, up positive; held until the
 //!                                 next; 0 0 hands it back to the host
 //!         trigger <l|r> <v>       0 to 1; 0 hands it back to the host
+//!         press <button> [<ms>] every <s> until world
+//!                                 again every <s> seconds until the title's
+//!                                 first in-game tick (menus that come up late)
 //! ```
 //!
 //! Buttons: A, B, X, Y, MENU, VIEW, UP, DOWN, LEFT, RIGHT, LEFT_SHOULDER,
@@ -70,6 +73,8 @@ enum What {
 struct Step {
     when: When,
     what: What,
+    /// `every <s> until world`: done again this long after, until the world runs.
+    every: Option<Duration>,
 }
 
 fn button_name(bit: u32) -> &'static str {
@@ -153,6 +158,24 @@ fn what(words: &[&str]) -> Result<What, String> {
     })
 }
 
+/// `<step> every <s> until world`: the step and its period.
+fn repeat<'a>(words: &'a [&'a str]) -> Result<(&'a [&'a str], Option<Duration>), String> {
+    match words {
+        [step @ .., "every", s, "until", "world"] => {
+            let every = s
+                .strip_suffix('s')
+                .unwrap_or(s)
+                .parse::<f64>()
+                .ok()
+                .filter(|s| *s >= 0.5)
+                .and_then(|s| Duration::try_from_secs_f64(s).ok())
+                .ok_or_else(|| format!("`{s}` is no period of 0.5 s or more"))?;
+            Ok((step, Some(every)))
+        }
+        _ => Ok((words, None)),
+    }
+}
+
 /// The steps of a script, or the first bad line (from 1) and what is wrong.
 /// A UTF-8 byte order mark before the first line is skipped.
 fn parse(text: &str) -> Result<Vec<Step>, (usize, String)> {
@@ -163,7 +186,10 @@ fn parse(text: &str) -> Result<Vec<Step>, (usize, String)> {
         let Some((first, rest)) = words.split_first() else {
             continue;
         };
-        let step = when(first).and_then(|when| what(rest).map(|what| Step { when, what }));
+        let step = when(first).and_then(|when| {
+            let (rest, every) = repeat(rest)?;
+            what(rest).map(|what| Step { when, what, every })
+        });
         steps.push(step.map_err(|e| (i + 1, e))?);
     }
     Ok(steps)
@@ -233,8 +259,19 @@ impl Scripted {
             When::Seconds(at) => elapsed >= at,
             When::Frame(at) => frame >= at,
         };
-        let (due, left): (Vec<Step>, Vec<Step>) =
-            std::mem::take(&mut self.pending).into_iter().partition(due);
+        let world = crate::WORLD_STARTED.load(std::sync::atomic::Ordering::Relaxed);
+        let (due, mut left): (Vec<Step>, Vec<Step>) = std::mem::take(&mut self.pending)
+            .into_iter()
+            .filter(|s| !(world && s.every.is_some()))
+            .partition(due);
+        for step in &due {
+            if let Some(every) = step.every {
+                left.push(Step {
+                    when: When::Seconds(elapsed + every),
+                    ..*step
+                });
+            }
+        }
         self.pending = left;
         for step in due {
             tracing::debug!(

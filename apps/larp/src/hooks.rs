@@ -540,6 +540,349 @@ pub fn capacities(blake3_hex: &str, base: usize) {
     );
 }
 
+/// `sub_140BC0380(this, size, slot)` as it was.
+static SLOT_ENSURE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+/// The allocator's recursive critical section, as the image has it: the
+/// object, the lock and the unlock.
+static ALLOCATOR_LOCK_OBJECT: AtomicUsize = AtomicUsize::new(0);
+static ALLOCATOR_LOCK: AtomicUsize = AtomicUsize::new(0);
+static ALLOCATOR_UNLOCK: AtomicUsize = AtomicUsize::new(0);
+/// The allocator's capacity, watermark and two list heads, and whether the
+/// one-shot log of them has run.
+static RANGE_GLOBALS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+static RANGE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The slot ensure's arguments and result, and the lock's one argument.
+type SlotEnsureFn = unsafe extern "system" fn(usize, u32, usize) -> usize;
+type LockFn = unsafe extern "system" fn(usize);
+
+/// Says once what the allocator's globals hold: the node array's capacity,
+/// the free-range watermark and the two reserved list heads, and whether the
+/// heads are the init's adjacent top pair (values `capacity-2`/`capacity-1`,
+/// one apart, as the init at `+0x5BA9270` sets them — the globals themselves
+/// sit two bytes apart, `0x908f030`/`0x908f032`). That is what makes the
+/// free-node patch's `jbe` exactly the out-of-range half rather than a
+/// guess (issue #395, S2 §2.2).
+fn range_geometry_once() {
+    if RANGE_LOGGED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: the title's four globals in its mapped image, read as the title
+    // writes them (a u32 and three u16); this is a diagnostic of values the
+    // allocator keeps for the run.
+    let (capacity, watermark, head_a, head_b) = unsafe {
+        (
+            (RANGE_GLOBALS[0].load(Ordering::Relaxed) as *const u32).read_volatile(),
+            (RANGE_GLOBALS[1].load(Ordering::Relaxed) as *const u16).read_volatile(),
+            (RANGE_GLOBALS[2].load(Ordering::Relaxed) as *const u16).read_volatile(),
+            (RANGE_GLOBALS[3].load(Ordering::Relaxed) as *const u16).read_volatile(),
+        )
+    };
+    tracing::info!(
+        capacity,
+        watermark,
+        head_a,
+        head_b,
+        "hook: range allocator's nodes, watermark, heads (heads adjacent, capacity-2/capacity-1: {})",
+        head_a.wrapping_add(1) == head_b
+    );
+}
+
+/// In place of `sub_140BC0380`: the slot's A and B sizes are read, the four
+/// free/alloc helpers are called and the tail call runs as one step under the
+/// allocator's own lock, so two workers cannot both pass the size test on one
+/// slot and overwrite a live node (issue #395: a list cycle a walker spins on,
+/// or a dangling -1 link whose merge writes 20 bytes times 0xFFFFFFFF past the
+/// array). The helpers take the same object and it is recursive (the lock at
+/// `+0x4B40` counts its owner's re-entries), so their own lock/unlock nest.
+unsafe extern "system" fn slot_ensure_locked(this: usize, size: u32, slot: usize) -> usize {
+    // SAFETY: all three are stored before the detour is placed and never change.
+    let (lock, unlock, original) = unsafe {
+        (
+            std::mem::transmute::<usize, LockFn>(ALLOCATOR_LOCK.load(Ordering::Relaxed)),
+            std::mem::transmute::<usize, LockFn>(ALLOCATOR_UNLOCK.load(Ordering::Relaxed)),
+            std::mem::transmute::<usize, SlotEnsureFn>(SLOT_ENSURE_ORIGINAL.load(Ordering::Acquire)),
+        )
+    };
+    let object = ALLOCATOR_LOCK_OBJECT.load(Ordering::Relaxed);
+    range_geometry_once();
+    // SAFETY: the allocator's own object and entry points, and the body as it
+    // was with its own arguments.
+    unsafe {
+        lock(object);
+        let out = original(this, size, slot);
+        unlock(object);
+        out
+    }
+}
+
+/// Wraps the title's 16-bit range allocator's slot ensure in the allocator's
+/// own lock and makes its free-node check reject the -1 link, in the image at
+/// `base`, if it is a build we have them for
+/// (`larp_game::hooks::RangeAllocator`). Without the first, two workers can
+/// both pass the slot size test and overwrite a live node: the free lists take
+/// a cycle (a walker spins for good) or a link becomes -1 (the merge scales it
+/// by the node's 20 bytes and writes far outside the array). Without the
+/// second, `is_free_node(-1)` is true and the "mint a node" path hands -1 to
+/// that merge. Call before the title runs.
+///
+/// Ported from Victory-xmem's `crates/victory-loader/src/range_allocator.rs`
+/// (upstream PR #466, by vMohammad24, GPL-3.0-or-later; ported 2026-12-06):
+/// the same two fixes at the same three RVAs, with `larp_loader::detour`
+/// building the relay, the copy of the displaced prologue and the jump back,
+/// so no page is written executable and writable at once and no hand-written
+/// trampoline is needed.
+pub fn range_allocator(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "#395's hang and its -1 crash are not fixed";
+    let Some(r) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.range_allocator.as_ref()) else {
+        tracing::warn!("hook: none for this build (range allocator): {WITHOUT}");
+        return;
+    };
+    for (slot, rva) in RANGE_GLOBALS.iter().zip([r.capacity, r.watermark, r.head_a, r.head_b]) {
+        slot.store(base + rva, Ordering::Relaxed);
+    }
+    ALLOCATOR_LOCK_OBJECT.store(base + r.lock_object, Ordering::Relaxed);
+    ALLOCATOR_LOCK.store(base + r.lock, Ordering::Relaxed);
+    ALLOCATOR_UNLOCK.store(base + r.unlock, Ordering::Relaxed);
+    let f = &r.slot_ensure;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`;
+    // the entry bytes are whole instructions with no rip-relative operand and
+    // no branch into them, and no title code runs yet.
+    match unsafe {
+        larp_loader::detour(
+            base + f.rva,
+            f.entry,
+            f.rip_relative,
+            slot_ensure_locked as *const () as usize,
+            &SLOT_ENSURE_ORIGINAL,
+        )
+    } {
+        Ok(()) => tracing::info!(
+            site = format_args!("{:#x}", f.rva),
+            "hook: range allocator's slot ensure runs under the allocator's lock (the race between workers is gone)"
+        ),
+        Err(e) => tracing::warn!(
+            "hook: range allocator's slot ensure at title+{:#x} not placed: {e}; {WITHOUT}",
+            f.rva
+        ),
+    }
+    let p = &r.is_free_node_head;
+    // SAFETY: as above; the patch replaces bytes it compares first with as many.
+    match unsafe { larp_loader::patch(base + p.rva, p.old, p.new) } {
+        Ok(()) => tracing::info!(
+            site = format_args!("{:#x}", p.rva),
+            "hook: range allocator's free-node check rejects the -1 link (the merge's wild write is unreachable from there)"
+        ),
+        Err(e) => tracing::warn!(
+            "hook: range allocator's free-node check at title+{:#x} not patched: {e}; {WITHOUT}",
+            p.rva
+        ),
+    }
+}
+
+#[cfg(test)]
+mod range_allocator_tests {
+    use super::RETAIL_BUILD;
+
+    fn range_allocator() -> larp_game::hooks::RangeAllocator {
+        larp_game::hooks::hooks(RETAIL_BUILD).and_then(|h| h.range_allocator).expect("the build's entry")
+    }
+
+    /// The free-node patch changes one byte of the check, `je` to `jbe`: same
+    /// length, same target, so the free set only ever narrows (issue #395).
+    #[test]
+    fn the_free_node_check_rejects_the_negative_index() {
+        let p = range_allocator().is_free_node_head;
+        assert_eq!(p.old.len(), p.new.len());
+        assert_eq!(p.old[7], 0x74, "je short");
+        assert_eq!(p.new[7], 0x76, "jbe short");
+        assert_eq!(&p.old[..7], &p.new[..7], "the compare is as it was");
+        assert_eq!(p.old[8], p.new[8], "the same target");
+        assert_eq!(p.old.iter().zip(p.new).filter(|(old, new)| old != new).count(), 1);
+    }
+
+    /// The slot ensure's prologue is whole instructions that fit a detour's
+    /// displacement (5 to 19 bytes) and hold no RIP-relative operand, so the
+    /// detour can move it to its copy (`larp_loader::detour`).
+    #[test]
+    fn the_slot_ensure_prologue_fits_a_detour() {
+        let f = range_allocator().slot_ensure;
+        assert_eq!(f.entry.len(), 15);
+        assert!((5..=19).contains(&f.entry.len()));
+        assert!(f.rip_relative.is_empty());
+    }
+
+    /// The allocator's globals sit where the init reads and writes them: the
+    /// capacity's dword, then the watermark and the two heads as u16s. The
+    /// globals sit two bytes apart (`+0x14`/`+0x16` from the capacity's
+    /// RVA); their VALUES are `capacity-2`/`capacity-1`, adjacent, which is
+    /// what `jbe` relies on.
+    #[test]
+    fn the_allocator_geometry_is_the_one_the_init_sets() {
+        let r = range_allocator();
+        assert_eq!(r.watermark, r.capacity + 0x12);
+        assert_eq!(r.head_a, r.capacity + 0x14);
+        assert_eq!(r.head_b, r.capacity + 0x16);
+        assert_eq!(r.head_b - r.head_a, 2);
+    }
+}
+
+/// `fill` as it was, `find`, and where the key's pools and the item
+/// table's bucket count are (`larp_game::hooks::FrameItemLookup`).
+static FILL_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static ITEM_FIND: AtomicUsize = AtomicUsize::new(0);
+static ITEM_POOLS: AtomicUsize = AtomicUsize::new(0);
+static ITEM_BUCKETS: AtomicUsize = AtomicUsize::new(0);
+/// Items skipped because the table lacked their key.
+static ITEMS_SKIPPED: AtomicUsize = AtomicUsize::new(0);
+
+/// `fill(flags, item, view, ...)`: seven arguments of a register's width or
+/// less, nothing returned.
+type FillFn = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize, usize);
+type FindFn = unsafe extern "system" fn(u32) -> i32;
+
+/// The key `fill` looks `item` up by, made as it makes it: `0x1FFFF` for
+/// no item; else the item's pool (its byte at +0x30, five bits) at bit 17,
+/// its index in the pool (its distance from the pool's base over the
+/// pool's item size, seventeen bits) at bit 0, and the top ten bits of the
+/// slot's generation (shifted left five) at bit 22.
+///
+/// # Safety
+/// `item` is null or one of the title's items, and `pools` is the title's
+/// table of pools in its mapped image.
+unsafe fn item_key(pools: usize, item: usize) -> u32 {
+    if item == 0 {
+        return 0x1_FFFF;
+    }
+    // SAFETY: by contract; the reads are the ones `fill` makes before its probe.
+    unsafe {
+        let pool = u32::from(((item + 0x30) as *const u8).read());
+        let p = ((pools + pool as usize * 8) as *const usize).read();
+        let base = (p as *const u64).read();
+        let size = u64::from(((p + 8) as *const u32).read());
+        let index = ((item as u64).wrapping_sub(base) / size) as u32 & 0x1_FFFF;
+        let generations = ((p + 0x28) as *const usize).read();
+        let generation = ((generations + index as usize * 4) as *const u32).read();
+        ((pool & 0x1F) << 17) | index | ((generation << 5) & 0xFFC0_0000)
+    }
+}
+
+/// In place of `fill`: asks the title's own `find` for the item's key
+/// first, and skips an item whose key the table lacks, where `fill` would
+/// probe for it for good (issues #1739, #1768). An item the table has goes
+/// through `fill` as before.
+unsafe extern "system" fn fill_if_found(a: usize, item: usize, c: usize, d: usize, e: usize, f: usize, g: usize) {
+    // SAFETY: all four are stored before the detour is placed and never change.
+    let (original, find) = unsafe {
+        (
+            std::mem::transmute::<usize, FillFn>(FILL_ORIGINAL.load(Ordering::Acquire)),
+            std::mem::transmute::<usize, FindFn>(ITEM_FIND.load(Ordering::Relaxed)),
+        )
+    };
+    // SAFETY: `item` is what the title passed `fill`, the pools and the
+    // bucket count are the title's, and `find` reads the same table `fill`
+    // would, stopping at its first empty slot.
+    let (key, found) = unsafe {
+        let key = item_key(ITEM_POOLS.load(Ordering::Relaxed), item);
+        let buckets = (ITEM_BUCKETS.load(Ordering::Relaxed) as *const u32).read_volatile();
+        (key, buckets != 0 && find(key) >= 0)
+    };
+    if !found {
+        let n = ITEMS_SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 16 || n.is_power_of_two() {
+            tracing::warn!(
+                key = format_args!("{key:#010x}"),
+                item = format_args!("{item:#x}"),
+                skipped = n,
+                "hook: a frame item the item table lacks is skipped (the title's lookup would probe for it for good and the frame would never end)"
+            );
+        }
+        return;
+    }
+    // SAFETY: the function as it was, with the arguments it was called with.
+    unsafe { original(a, item, c, d, e, f, g) }
+}
+
+/// Makes the frame's lookup of a visible item skip an item the item table
+/// lacks, in the image at `base`, if it is a build we have it for
+/// (`larp_game::hooks::FrameItemLookup`). Without it, a key the table lacks
+/// keeps a worker probing for good, the frame never ends, and 20 s later
+/// the title's watchdog ends the process with a write to 0 (issues #1739,
+/// #1768). The miss and the mechanism were found by danieltr3s (#1768);
+/// this asks the title's own lookup, so the table's layout and hash are not
+/// copied here. Call before the title runs. `LARP_FRAME_ITEM_GUARD=0`
+/// leaves `fill` as the title has it.
+pub fn frame_item_lookup(blake3_hex: &str, base: usize) {
+    if std::env::var("LARP_FRAME_ITEM_GUARD").is_ok_and(|v| v.trim() == "0") {
+        tracing::info!("hook: frame item lookup off (LARP_FRAME_ITEM_GUARD=0): a missing item stops the frame for good");
+        return;
+    }
+    let Some(l) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.frame_item_lookup.as_ref()) else {
+        tracing::warn!("hook: none for this build (frame item lookup): a missing item stops the frame for good");
+        return;
+    };
+    ITEM_FIND.store(base + l.find, Ordering::Relaxed);
+    ITEM_POOLS.store(base + l.pools, Ordering::Relaxed);
+    ITEM_BUCKETS.store(base + l.buckets, Ordering::Relaxed);
+    let f = &l.fill;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`; the entry bytes are whole instructions with no rip-relative
+    // operand and no branch into them, and no title code runs yet.
+    match unsafe {
+        larp_loader::detour(base + f.rva, f.entry, f.rip_relative, fill_if_found as *const () as usize, &FILL_ORIGINAL)
+    } {
+        Ok(()) => tracing::info!(
+            site = format_args!("{:#x}", f.rva),
+            "hook: the frame's item lookup skips an item the item table lacks (LARP_FRAME_ITEM_GUARD=0 turns it off)"
+        ),
+        Err(e) => tracing::warn!(
+            "hook: frame item lookup at title+{:#x} not placed: {e}; a missing item stops the frame for good",
+            f.rva
+        ),
+    }
+}
+
+#[cfg(test)]
+mod frame_item_lookup_tests {
+    use super::RETAIL_BUILD;
+
+    /// The prologue is eight pushes and a `sub rsp`: sixteen bytes of whole
+    /// instructions, within a detour's displacement, none RIP-relative.
+    #[test]
+    fn the_fill_prologue_fits_a_detour() {
+        let l = larp_game::hooks::hooks(RETAIL_BUILD).and_then(|h| h.frame_item_lookup).expect("the build's entry");
+        assert_eq!(l.fill.entry.len(), 16);
+        assert!((5..=19).contains(&l.fill.entry.len()));
+        assert!(l.fill.rip_relative.is_empty());
+        assert_eq!(&l.fill.entry[12..], &[0x48, 0x83, 0xEC, 0x28], "sub rsp, 28h ends it");
+    }
+
+    /// A null item's key is the title's `0x1FFFF`, read from nothing.
+    #[test]
+    fn a_null_item_has_the_titles_null_key() {
+        // SAFETY: a null item reads no memory.
+        assert_eq!(unsafe { super::item_key(0, 0) }, 0x1_FFFF);
+    }
+
+    /// The key packs pool, index and generation as `fill` does: an item at
+    /// index 3 of pool 7 (items of 0x40 bytes), whose slot's generation is
+    /// 0x01234567.
+    #[test]
+    fn the_key_is_packed_as_the_title_packs_it() {
+        let generations = [0x0123_4567u32; 8];
+        let mut items = vec![0u8; 0x40 * 8];
+        items[3 * 0x40 + 0x30] = 7;
+        let mut pool = [0u8; 0x30];
+        pool[..8].copy_from_slice(&(items.as_ptr() as u64).to_le_bytes());
+        pool[8..12].copy_from_slice(&0x40u32.to_le_bytes());
+        pool[0x28..0x30].copy_from_slice(&(generations.as_ptr() as u64).to_le_bytes());
+        let pools = [pool.as_ptr() as usize; 32];
+        // SAFETY: every read lands in the arrays above.
+        let key = unsafe { super::item_key(pools.as_ptr() as usize, items.as_ptr() as usize + 3 * 0x40) };
+        assert_eq!(key, (7 << 17) | 3 | ((0x0123_4567u32 << 5) & 0xFFC0_0000));
+    }
+}
+
 /// The title's functions as they were, for the detours below, and where
 /// its globals for the pager's windows are.
 static RELEASE: AtomicUsize = AtomicUsize::new(0);
@@ -945,8 +1288,8 @@ extern "system" fn readback_dest(item: *mut u8) -> u64 {
 /// image whose entries are not the code the table names, is an error that
 /// stops the run. Call before the title runs, and before
 /// [`streamed_final`], which follows it.
-/// `budget`: the pool budget the launch asked for in the title's place, in
-/// bytes (`larp_gpu::pager`, `lower_budget`).
+/// `budget`: the category-scaling target the launch asked for, in bytes
+/// (`larp_gpu::pager`); the native total pool is preserved for required loads.
 pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Result<(), String> {
     let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.stream_pager) else {
         return Err("no table of the streaming pager's entry points for this build (stream pager): the layer serves \
@@ -1115,6 +1458,7 @@ extern "system" fn ingame_ticking(state: usize) -> usize {
     static WORLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !WORLD.load(Ordering::Relaxed) && !WORLD.swap(true, Ordering::Relaxed) {
         tracing::info!("world starts: the title's first in-game tick");
+        larp_hle::WORLD_STARTED.store(true, Ordering::Relaxed);
     }
     larp_hle::reflex::tick_begin();
     let result = original(state);

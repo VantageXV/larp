@@ -4,10 +4,12 @@
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
+//! * [`ordered`]: a line of work run in order by one thread, with flushes.
 
 pub mod config;
 pub mod i18n;
 pub mod logging;
+pub mod ordered;
 pub mod pad;
 pub mod policy;
 pub mod switch;

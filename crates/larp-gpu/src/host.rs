@@ -3442,9 +3442,13 @@ const HELD_LATELY: usize = 8;
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 /// Fast thread-local direct-mapped cache of `(list_id, refresh_epoch, shadow, address, len_flag)`
-/// entries already inserted into `HostList`'s `deferred.refreshed`. Because `list_id` is unique
-/// per list lifetime and `refresh_epoch` increments on every `deferred.refreshed.clear()`, a hit
-/// is guaranteed to still be present in `deferred.refreshed` with zero lock acquisition.
+/// entries already inserted into `HostList`'s `deferred.refreshed`.
+///
+/// Invalidation uses an even/odd seqlock protocol on `HostList::refresh_epoch`:
+/// every path that empties `deferred.refreshed` (under the `deferred` mutex) bumps
+/// `refresh_epoch` to an odd value *before* clearing and back to an even value
+/// *after* clearing. Lock-free readers reject odd epochs and re-verify both `id`
+/// and `refresh_epoch` after a TLS hit before returning without the mutex.
 const REFRESH_CACHE_SIZE: usize = 64;
 
 #[derive(Clone, Copy, Default)]
@@ -3481,6 +3485,41 @@ fn refresh_cache_hit(list_id: u64, epoch: u64, shadow: usize, address: usize, le
             && e.address == address
             && e.len_flag == len_flag
     })
+}
+
+#[inline(always)]
+fn refresh_cache_hit_validated_with(
+    id: &std::sync::atomic::AtomicU64,
+    epoch_atom: &std::sync::atomic::AtomicU64,
+    shadow: usize,
+    address: usize,
+    len_flag: usize,
+    after_lookup: impl FnOnce(),
+) -> bool {
+    let e1 = epoch_atom.load(Ordering::Acquire);
+    if (e1 & 1) != 0 {
+        return false;
+    }
+    let id1 = id.load(Ordering::Acquire);
+    if !refresh_cache_hit(id1, e1, shadow, address, len_flag) {
+        return false;
+    }
+    after_lookup();
+    std::sync::atomic::fence(Ordering::Acquire);
+    let e2 = epoch_atom.load(Ordering::Acquire);
+    let id2 = id.load(Ordering::Acquire);
+    e1 == e2 && id1 == id2
+}
+
+#[inline(always)]
+fn refresh_cache_hit_validated(
+    id: &std::sync::atomic::AtomicU64,
+    epoch_atom: &std::sync::atomic::AtomicU64,
+    shadow: usize,
+    address: usize,
+    len_flag: usize,
+) -> bool {
+    refresh_cache_hit_validated_with(id, epoch_atom, shadow, address, len_flag, || {})
 }
 
 #[inline(always)]
@@ -8308,7 +8347,7 @@ impl Host {
                     to: &send.copy.buffer,
                     from: &send.upload,
                     offset: send.offset,
-                    at: 0,
+                    at: send.copy.base(),
                     len: send.len,
                 });
             }
@@ -8375,7 +8414,7 @@ impl Host {
                     ..Default::default()
                 }]);
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                    list.CopyBufferRegion(&send.copy.buffer, send.copy.base(), &send.upload, send.offset, send.len);
                 }
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
@@ -8421,7 +8460,7 @@ impl Host {
                     to: send.copy.buffer.clone(),
                     from: send.upload.clone(),
                     offset: send.offset,
-                    at: 0,
+                    at: send.copy.base(),
                     len: send.len,
                 })
                 .collect();
@@ -8453,7 +8492,7 @@ impl Host {
                 list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                    list.CopyBufferRegion(&send.copy.buffer, send.copy.base(), &send.upload, send.offset, send.len);
                 }
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
@@ -9654,7 +9693,7 @@ impl Host {
                     })?;
                     crate::cardzones::layer(list, true, "layer: copies between card copies");
                     for c in &copies {
-                        list.CopyBufferRegion(&c.dst.buffer, c.to, &c.src.buffer, c.from, c.len);
+                        list.CopyBufferRegion(&c.dst.buffer, c.dst.base() + c.to, &c.src.buffer, c.src.base() + c.from, c.len);
                     }
                     crate::cardzones::layer_close(list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
@@ -10053,7 +10092,7 @@ impl Host {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
                 for (shadow, lo, hi, at) in &pieces {
-                    list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                    list.CopyBufferRegion(&buffer, *at, &shadow.buffer, shadow.base() + *lo as u64, (*hi - *lo) as u64);
                 }
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
@@ -10506,7 +10545,8 @@ impl Host {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
                     for &(i, lo, hi, at) in &pieces {
-                        list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
+                        let shadow = &plan.ranges[i].shadow;
+                        list.CopyBufferRegion(fetched, at, &shadow.buffer, shadow.base() + lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -10856,13 +10896,15 @@ impl Host {
     /// Tile mappings of reserved buffers (`crate::sparse`) go to the
     /// graphics queue ahead of the submission's lists: `send` puts them on
     /// the queue it is given. With `unmaps` (mappings taken out) the queue
-    /// goes behind every compute flight in the air first
-    /// ([`Host::graphics_send`]): a list that holds nothing of the tiles
-    /// may still run there. New mappings need no wait: nothing sent before
-    /// them reaches their tiles. Either way the send is marked, so that every
-    /// compute submission from here on goes behind it ([`Host::sends_signal`]).
+    /// goes behind every copy-queue write sent so far and every compute
+    /// flight ([`Host::behind_copies`], [`Host::graphics_send`]): a list
+    /// that holds nothing of the tiles may still read or write them there.
+    /// New mappings need no wait: nothing sent before them reaches their
+    /// tiles. Either way the send is marked, so that every compute submission
+    /// from here on goes behind it ([`Host::sends_signal`]).
     pub(crate) fn tiles_send(&self, unmaps: bool, send: impl FnOnce(&ID3D12CommandQueue)) {
         if unmaps {
+            self.behind_copies(crate::queues::GRAPHICS);
             self.graphics_send(crate::queues::SEND_TILES, |_| false);
         } else {
             self.sends_made.store(true, Ordering::Relaxed);
@@ -12434,10 +12476,12 @@ impl HostList {
     /// list's last submission finished.
     fn clear(&self) {
         self._alive.used();
-        self.id.store(fresh_id(), Ordering::Relaxed);
+        self.id.store(fresh_id(), Ordering::Release);
         {
             let mut deferred = self.deferred();
+            self.refresh_epoch.fetch_add(1, Ordering::Release);
             deferred.clear();
+            self.refresh_epoch.fetch_add(1, Ordering::Release);
             for held in &self.held_lately {
                 held.store(0, Ordering::Relaxed);
             }
@@ -12814,7 +12858,7 @@ impl HostList {
                 }]);
                 let mut chunks: Vec<&ID3D12Resource> = Vec::new();
                 for (chunk, at, shadow, from, len) in &fills {
-                    list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
+                    list.CopyBufferRegion(chunk, *at, &shadow.buffer, shadow.base() + *from, *len);
                     if !chunks.iter().any(|c| c.as_raw() == chunk.as_raw()) {
                         chunks.push(chunk);
                     }
@@ -13069,6 +13113,14 @@ impl HostList {
         deferred
             .copies
             .push(Step::Copy(dst as usize, src as usize, len, from));
+        self.clear_refreshed(&mut deferred);
+    }
+
+    /// Empties `deferred.refreshed` while holding `self.deferred()`, bracketing
+    /// the clear with odd/even `refresh_epoch` bumps so lock-free TLS readers
+    /// cannot validate a stale pre-clear entry.
+    fn clear_refreshed(&self, deferred: &mut Deferred) {
+        self.refresh_epoch.fetch_add(1, Ordering::Release);
         deferred.refreshed.clear();
         self.refresh_epoch.fetch_add(1, Ordering::Release);
     }
@@ -13137,7 +13189,7 @@ impl HostList {
                 Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                 ..Default::default()
             }]);
-            self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
+            self.list.CopyBufferRegion(buffer, at, &shadow.buffer, shadow.base() + offset, len);
             self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
             *readable = true;
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
@@ -13240,8 +13292,7 @@ impl HostList {
         ask: Ask,
     ) {
         let ptr = std::sync::Arc::as_ptr(shadow) as usize;
-        let (list_id, epoch) = self.refresh_key();
-        if refresh_cache_hit(list_id, epoch, ptr, address, len) {
+        if refresh_cache_hit_validated(&self.id, &self.refresh_epoch, ptr, address, len) {
             return;
         }
         let mut deferred = self.deferred();
@@ -13251,8 +13302,9 @@ impl HostList {
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len, ask));
         }
+        let cur_id = self.id.load(Ordering::Acquire);
         let cur_epoch = self.refresh_epoch.load(Ordering::Acquire);
-        refresh_cache_put(list_id, cur_epoch, ptr, address, len);
+        refresh_cache_put(cur_id, cur_epoch, ptr, address, len);
     }
 
     /// Brings exactly `[address, address + len)` of a buffer's host copy up
@@ -13268,8 +13320,7 @@ impl HostList {
     ) {
         let ptr = std::sync::Arc::as_ptr(shadow) as usize;
         let tagged = len | (1usize << 63);
-        let (list_id, epoch) = self.refresh_key();
-        if refresh_cache_hit(list_id, epoch, ptr, address, tagged) {
+        if refresh_cache_hit_validated(&self.id, &self.refresh_epoch, ptr, address, tagged) {
             return;
         }
         let mut deferred = self.deferred();
@@ -13278,8 +13329,9 @@ impl HostList {
         if deferred.refreshed.insert(key) {
             deferred.copies.push(Step::Exact(shadow.clone(), address, len, ask));
         }
+        let cur_id = self.id.load(Ordering::Acquire);
         let cur_epoch = self.refresh_epoch.load(Ordering::Acquire);
-        refresh_cache_put(list_id, cur_epoch, ptr, address, tagged);
+        refresh_cache_put(cur_id, cur_epoch, ptr, address, tagged);
     }
 
     /// Shaders of the list write `[address, address + len)` of a buffer's
@@ -13540,7 +13592,6 @@ impl HostList {
     /// atomics, at least two in a row for every clamp; in mapped memory on
     /// a card of its own each of them crosses the bus.
     fn make_card_budget(&self) -> Option<ID3D12Resource> {
-        self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
         let buffer = host()?.uav_buffer(Pool::Bind, 256)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
@@ -13550,24 +13601,22 @@ impl HostList {
     /// copy of the budget: common, written as a copy, then left for
     /// unordered access until the list closes ([`HostList::card_budget_out`]).
     fn zero_card_budget(&self, card: &ID3D12Resource) {
-        let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
-            return;
-        };
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
         let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
             Dest: at + offset,
             Value: 0,
         });
-        // SAFETY: an open list; the buffer is the list's own and in the
-        // common state at the start of every recording.
+        // SAFETY: an open `ID3D12GraphicsCommandList7` (inherits List2); the
+        // buffer is the list's own and in the common state at the start of
+        // every recording.
         unsafe {
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
-            list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+            self.list7.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -13754,6 +13803,23 @@ impl HostList {
         }
     }
 
+    /// Keeps two COM objects alive under a single `deferred` lock acquisition
+    /// (used for `p.pso` + `p.root` on every pipeline state change). Returns
+    /// `true` iff `a` was newly added to this recording's held set.
+    pub(crate) fn keep_two(&self, a: &impl Interface, b: &impl Interface) -> bool {
+        let mut deferred = self.deferred();
+        let first_a = deferred.kept_ids.insert(a.as_raw() as usize);
+        if first_a && let Ok(obj) = a.cast::<windows::core::IUnknown>() {
+            deferred.kept.push(obj);
+        }
+        if deferred.kept_ids.insert(b.as_raw() as usize)
+            && let Ok(obj) = b.cast::<windows::core::IUnknown>()
+        {
+            deferred.kept.push(obj);
+        }
+        first_a
+    }
+
     #[cfg(test)]
     pub(crate) fn kept_for_test(&self, object: &impl Interface) -> bool {
         self.deferred().kept_ids.contains(&(object.as_raw() as usize))
@@ -13799,8 +13865,7 @@ impl HostList {
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Run(Box::new(work)));
-        deferred.refreshed.clear();
-        self.refresh_epoch.fetch_add(1, Ordering::Release);
+        self.clear_refreshed(&mut deferred);
     }
 
     /// As [`HostList::defer`], for work that writes only host memory.
@@ -15165,7 +15230,7 @@ impl Meter {
             self.intervals.push(us);
         }
         if crate::framelog::on() {
-            crate::framelog::present(interval);
+            crate::framelog::present(interval, now);
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -15292,8 +15357,10 @@ impl Meter {
         crate::hostmem::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
+        crate::subq::line(frames);
         mips_send_line(frames);
         crate::mips::place_line();
+        crate::copyahead::line();
         presents_ahead_line();
         crate::shadow::back_line(frames);
         {
@@ -17370,8 +17437,17 @@ impl Host {
         shown: &crate::resource::HostTexture,
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
+        title_called: Option<std::time::Instant>,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
+        // The frame meter (and the frame log) count the present where the
+        // title called it: with the present on the submit worker
+        // (`LARP_PRESENT_ASYNC`, `crate::queue`) that is `title_called`;
+        // else where the host's Present returned, as before.
+        let counted = |meter: &mut Meter, hwnd: HWND| match title_called {
+            Some(at) => meter.frame_at(hwnd, at),
+            None => meter.frame(hwnd),
+        };
         let texture = &shown.texture;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
@@ -17491,7 +17567,7 @@ impl Host {
         if !streamline
             && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
         {
-            p.meter.frame(p.hwnd);
+            counted(&mut p.meter, p.hwnd);
             return Some(false);
         }
         // SAFETY: our swap chain, list and a live source texture.
@@ -17620,7 +17696,7 @@ impl Host {
                     present_ahead(flown, air, called.elapsed());
                 }
             }
-            p.meter.frame(p.hwnd);
+            counted(&mut p.meter, p.hwnd);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
@@ -19266,6 +19342,94 @@ mod sent_once_tests {
     }
 }
 
+
+#[cfg(test)]
+mod refresh_cache_tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::{Arc, Barrier};
+
+    /// Reproduces the review interleaving: reader observes the pre-clear epoch
+    /// and matches its TLS cache entry, pauses while a writer clears `refreshed`
+    /// with odd/even `refresh_epoch` bumps under the mutex, and resumes.
+    /// Validation must reject the stale hit so the fallback path re-inserts the
+    /// refresh into `refreshed`.
+    #[test]
+    fn refresh_cache_rejects_stale_hit_when_clear_interleaves_after_lookup() {
+        let id = Arc::new(AtomicU64::new(fresh_id()));
+        let epoch = Arc::new(AtomicU64::new(0));
+        let refreshed = Arc::new(Mutex::new(FastSet::<(usize, usize, usize)>::default()));
+
+        let key = (0x1234_0000usize, 0x4000usize, 256usize);
+        {
+            let mut set = refreshed.lock().unwrap();
+            set.insert(key);
+            refresh_cache_put(id.load(Ordering::Acquire), epoch.load(Ordering::Acquire), key.0, key.1, key.2);
+        }
+        assert!(refresh_cache_hit_validated(&id, &epoch, key.0, key.1, key.2));
+
+        let hit_taken = Arc::new(Barrier::new(2));
+        let clear_done = Arc::new(Barrier::new(2));
+
+        let writer_epoch = Arc::clone(&epoch);
+        let writer_set = Arc::clone(&refreshed);
+        let writer_hit = Arc::clone(&hit_taken);
+        let writer_done = Arc::clone(&clear_done);
+        let writer = std::thread::spawn(move || {
+            writer_hit.wait();
+            let mut set = writer_set.lock().unwrap();
+            writer_epoch.fetch_add(1, Ordering::Release);
+            set.clear();
+            writer_epoch.fetch_add(1, Ordering::Release);
+            drop(set);
+            writer_done.wait();
+        });
+
+        let hit = refresh_cache_hit_validated_with(&id, &epoch, key.0, key.1, key.2, || {
+            hit_taken.wait();
+            clear_done.wait();
+        });
+        assert!(!hit, "stale TLS hit must be rejected after interleaved clear");
+
+        // Fallback path under mutex re-inserts and updates TLS for the new epoch.
+        {
+            let mut set = refreshed.lock().unwrap();
+            assert!(set.insert(key), "key must have been cleared and require re-insertion");
+            refresh_cache_put(id.load(Ordering::Acquire), epoch.load(Ordering::Acquire), key.0, key.1, key.2);
+        }
+        writer.join().unwrap();
+
+        assert!(refreshed.lock().unwrap().contains(&key));
+        assert!(refresh_cache_hit_validated(&id, &epoch, key.0, key.1, key.2));
+    }
+
+    /// Odd epoch (clear in progress) and list-id resets must both reject TLS hits.
+    #[test]
+    fn refresh_cache_rejects_mid_clear_odd_epoch_and_id_reset() {
+        let id = AtomicU64::new(fresh_id());
+        let epoch = AtomicU64::new(0);
+        let key = (0x5678_0000usize, 0x8000usize, 128usize);
+
+        refresh_cache_put(id.load(Ordering::Acquire), 0, key.0, key.1, key.2);
+        assert!(refresh_cache_hit_validated(&id, &epoch, key.0, key.1, key.2));
+
+        // Mid-clear odd epoch rejects immediately.
+        epoch.fetch_add(1, Ordering::Release);
+        assert!(!refresh_cache_hit_validated(&id, &epoch, key.0, key.1, key.2));
+
+        // Post-clear even epoch (2) still rejects entry cached at epoch 0.
+        epoch.fetch_add(1, Ordering::Release);
+        assert!(!refresh_cache_hit_validated(&id, &epoch, key.0, key.1, key.2));
+
+        // Re-cached at epoch 2 hits again.
+        refresh_cache_put(id.load(Ordering::Acquire), 2, key.0, key.1, key.2);
+        assert!(refresh_cache_hit_validated(&id, &epoch, key.0, key.1, key.2));
+
+        // List reset bumps `id`, invalidating the TLS entry.
+        id.store(fresh_id(), Ordering::Release);
+        assert!(!refresh_cache_hit_validated(&id, &epoch, key.0, key.1, key.2));
+    }
+}
 #[cfg(test)]
 mod switch_tests {
     /// Set in the process [`child`] starts, to what that process expects

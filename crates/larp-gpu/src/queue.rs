@@ -1703,8 +1703,8 @@ fn present_copied(all: &[CopiedPlane]) {
                 (!res.is_null()).then(|| crate::resource::host_copy(res)).flatten()
             })
             .collect();
-        let reflex = crate::reflex::present_begin();
-        let shown = host.present(&texture, &over, frame);
+        let reflex = crate::reflex::present_marks(crate::reflex::present_frame());
+        let shown = host.present(&texture, &over, frame, None);
         crate::reflex::present_end(reflex);
         #[cfg(feature = "diagnostics")]
         blinks(frame, resource, shown);

@@ -200,6 +200,11 @@ pub(super) enum Rule {
     /// wave and gives the wave-wide values itself: no group barrier, no group memory but the
     /// dword the host waves count themselves with. The entry's comment names the wave-wide
     /// values and why each half-wave's own would be wrong.
+    ///
+    /// With `LARP_SHADOW_SPLIT` a program whose group is several console waves that share
+    /// nothing but memory (`split_waves` in the parent module checks it) is first taken with its
+    /// group split into those waves, each a host group of its own in the [`Rule::WaveWide`]
+    /// form, the host dispatching that many times its groups in y.
     LanePairs,
     /// A console wave64 compute program whose thread group is one console wave, on a host of
     /// 32-lane waves: before any approximate form, the program as the console runs it. The
@@ -619,5 +624,15 @@ mod tests {
                 .collect();
             assert!(twice.is_empty(), "{name} names {twice:?} more than once");
         }
+    }
+
+    #[test]
+    fn cull_water_patches_calming_info_uses_idle_lds_guard() {
+        assert!(idle_lds_reads_of(0xcbf9b65f2249ba96));
+    }
+
+    #[test]
+    fn plane_shot_uses_idle_lds_guard() {
+        assert!(idle_lds_reads_of(0xbad01f53f53248e5));
     }
 }

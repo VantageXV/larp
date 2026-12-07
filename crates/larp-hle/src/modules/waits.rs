@@ -163,7 +163,40 @@ extern "system" fn WaitForSingleObjectEx(handle: HANDLE, timeout_ms: u32, alerta
     )
 }
 
+/// With the title threads' time inside the layer (`LARP_RECORD_TIMES`):
+/// the console instructions the loader emulated since the last report,
+/// each an illegal-instruction exception on the title thread that ran it.
+#[cfg(windows)]
+fn console_insn_report(frames: f64) {
+    use std::sync::Mutex;
+    static LAST: Mutex<Option<([u64; 10], u64)>> = Mutex::new(None);
+    let (now, zeroed) = larp_loader::console_insn_counts();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let (before, zeroed_before) = last.unwrap_or(([0; 10], 0));
+    *last = Some((now, zeroed));
+    let mut all = 0u64;
+    let kinds: Vec<String> = now
+        .iter()
+        .zip(before)
+        .zip(larp_loader::CONSOLE_INSN_KINDS)
+        .filter_map(|((&n, b), name)| {
+            let d = n.saturating_sub(b);
+            all += d;
+            (d > 0).then(|| format!("{name} {:.1}", d as f64 / frames))
+        })
+        .collect();
+    tracing::info!(
+        "console instructions emulated (LARP_RECORD_TIMES), per frame over {frames:.0} frames: {:.1} exceptions on the \
+         title's threads ({}), {:.2} MB zeroed by the zeroing loops",
+        all as f64 / frames,
+        if kinds.is_empty() { "none".to_owned() } else { kinds.join(", ") },
+        zeroed.saturating_sub(zeroed_before) as f64 / 1e6 / frames,
+    );
+}
+
 pub(crate) fn module() -> HleModule {
+    #[cfg(windows)]
+    larp_gpu::on_inside_report(console_insn_report);
     let mut exports = vec![hle_export!(Sleep)];
     // Do not install wait hooks at all unless explicitly enabled. The default
     // path therefore adds no per-wait branch or atomic read.

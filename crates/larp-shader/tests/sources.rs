@@ -39,7 +39,13 @@ fn sources_holds_every_source_but_the_data_entries_once() {
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
-        let listed = sources.iter().any(|s| *s == text);
+        // GTAPC: test-only modules (`*_tests.rs`) are not in the shader
+        // cache key, so they stay out of `sources` (adding them would
+        // invalidate every translated shader).
+        if name.ends_with("_tests.rs") {
+            continue;
+        }
+        let listed = sources.iter().any(|(_, s)| *s == text);
         if text.starts_with(DATA_ENTRIES) {
             assert!(
                 name.starts_with("emit/by_hash/") || name == "emit/sites/table.rs",

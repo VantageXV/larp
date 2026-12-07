@@ -81,7 +81,9 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     )
 }
 extern "system" fn release(this: This) -> u32 {
-    object::release_boxed::<Fence>(this)
+    // At the last reference: a signal or wait the submit worker has not run
+    // yet (`crate::subq`) may name the fence.
+    object::release_boxed_held::<Fence, ()>(this, crate::subq::flush)
 }
 /// The title's call: the value.
 extern "system" fn completed(this: This) -> u64 {
@@ -120,6 +122,8 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     let fence = fence(this);
     if event.is_null() {
         return fence.wait_null_event_with(value, || {
+            // The signal may still be the submit worker's to run.
+            crate::subq::flush();
             // With submissions sent to the card and not waited for
             // (`crate::host::late`) the signal may be behind them: settle
             // them without holding `fence.waiters` before blocking.

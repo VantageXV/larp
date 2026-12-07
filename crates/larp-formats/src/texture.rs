@@ -1539,6 +1539,121 @@ impl Texture {
     }
 }
 
+
+#[cfg(test)]
+mod pack_b_detile_tests {
+    use super::*;
+
+    fn reference_detile(
+        layout: &Layout,
+        tiled: &[u8],
+        mip: u32,
+        slice: u32,
+        linear: &mut [u8],
+        row_pitch: usize,
+        depth_pitch: usize,
+    ) {
+        let m = &layout.mips[mip as usize];
+        let n = layout.desc.element_bytes as usize;
+        let first = if layout.desc.dimension == Dimension::Tex3d { 0 } else { slice };
+        for z in 0..m.depth {
+            for y in 0..m.height {
+                for x in 0..m.width {
+                    let src_off = layout.offset(mip, x, y, first + z).unwrap() as usize;
+                    let dst_off = z as usize * depth_pitch + y as usize * row_pitch + x as usize * n;
+                    linear[dst_off..dst_off + n].copy_from_slice(&tiled[src_off..src_off + n]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn four_row_detile_and_tile_match_scalar_reference_bit_exact() {
+        let swizzles = [
+            Swizzle::LINEAR,
+            Swizzle::SW_256B_S,
+            Swizzle::SW_256B_D,
+            Swizzle::SW_4KB_S,
+            Swizzle::SW_4KB_D,
+            Swizzle::SW_64KB_S,
+            Swizzle::SW_64KB_D,
+        ];
+        let shapes = [
+            // Power-of-two (exercises 4-row micro-tile band path across all mips)
+            (Dimension::Tex2d, 128, 64, 1, 8),
+            // Non-power-of-two & non-multiple-of-4 heights (exercises 4-row + trailing rows + last run)
+            (Dimension::Tex2d, 73, 29, 1, 6),
+            (Dimension::Tex2d, 19, 7, 2, 4),
+            (Dimension::Tex2d, 5, 3, 1, 3),
+            // 3D texture
+            (Dimension::Tex3d, 32, 20, 6, 4),
+        ];
+
+        for &swizzle in &swizzles {
+            for &elem in &[1u32, 2, 4, 8, 16] {
+                for &(dim, width, height, depth, mips) in &shapes {
+                    let desc = Desc {
+                        dimension: dim,
+                        width,
+                        height,
+                        depth,
+                        mips,
+                        element_bytes: elem,
+                        block: 1,
+                        samples: 1,
+                        swizzle,
+                    };
+                    let Ok(layout) = Layout::new(&desc) else { continue };
+                    if !layout.addressable() {
+                        continue;
+                    }
+
+                    // Fill tiled memory with deterministic non-repeating bytes.
+                    let tiled: Vec<u8> = (0..layout.size as usize)
+                        .map(|i| ((i.wrapping_mul(131) ^ (i >> 7).wrapping_mul(17) ^ 0xA5) & 0xFF) as u8)
+                        .collect();
+
+                    let slices = if dim == Dimension::Tex3d { 1 } else { depth };
+                    for mip in 0..layout.mips.len() as u32 {
+                        let m = &layout.mips[mip as usize];
+                        let row_bytes = m.width as usize * elem as usize;
+                        // Pad row_pitch to 256 bytes like D3D12 upload footprints.
+                        let row_pitch = row_bytes.next_multiple_of(256);
+                        let depth_pitch = row_pitch * m.height as usize;
+                        let total_linear = depth_pitch * m.depth as usize;
+
+                        for slice in 0..slices {
+                            let mut fast = vec![0xCCu8; total_linear];
+                            let mut reference = vec![0xCCu8; total_linear];
+
+                            layout
+                                .detile(&tiled, mip, slice, &mut fast, row_pitch, depth_pitch)
+                                .expect("fast detile");
+                            reference_detile(&layout, &tiled, mip, slice, &mut reference, row_pitch, depth_pitch);
+                            assert_eq!(
+                                fast, reference,
+                                "detile mismatch swizzle={swizzle:?} elem={elem} dim={dim:?} {width}x{height}x{depth} mip={mip} slice={slice}"
+                            );
+
+                            // Verify tile() round-trip back into tiled memory.
+                            let mut retiled = vec![0u8; layout.size as usize];
+                            layout
+                                .tile(&mut retiled, mip, slice, &fast, row_pitch, depth_pitch)
+                                .expect("fast tile");
+                            let mut roundtrip = vec![0xCCu8; total_linear];
+                            reference_detile(&layout, &retiled, mip, slice, &mut roundtrip, row_pitch, depth_pitch);
+                            assert_eq!(
+                                roundtrip, reference,
+                                "tile round-trip mismatch swizzle={swizzle:?} elem={elem} dim={dim:?} {width}x{height}x{depth} mip={mip} slice={slice}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -268,8 +268,19 @@ pub extern "C" fn _invalid_parameter_noinfo_noreturn() -> ! {
 /// exception nothing catches, a library's own fatal check) or from ours.
 /// Under Proton the title vanished this way during its first load with
 /// nothing in any log. The handler returns, and the abort goes on.
+///
+/// Each C runtime DLL keeps its own table of signal handlers, so the
+/// handler goes into `msvcrt.dll`'s too: vkd3d-proton's `d3d12core.dll`
+/// (built with MinGW) calls that one's `abort`, which ours never saw. Its
+/// shader compiler (dxil-spirv) aborts on a program it cannot structure
+/// ("Potentially irreducible CFG detected?", "Fatal, detected infinite
+/// loop."), its message lost under Proton's `VKD3D_SHADER_DEBUG=none`, and
+/// `msvcrt`'s own "abnormal program termination" goes to the console, not
+/// to the log. A cold run's prewarm ended so, with code 3 and nothing
+/// logged. The report names the pipeline creations then running.
 pub fn report_host_aborts() {
     use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
     unsafe extern "C" {
         fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
     }
@@ -285,15 +296,34 @@ pub fn report_host_aborts() {
             .collect();
         let thread = std::thread::current();
         larp_loader::log_crash(&format!(
-            "host abort (the process exits with code 3) on thread {:?} ({}): {}",
+            "host abort (the process exits with code 3) on thread {:?} ({}, os thread {}): {}\n{}",
             thread.id(),
             thread.name().unwrap_or("unnamed"),
-            stack.join(" < ")
+            // SAFETY: a plain query.
+            unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
+            stack.join(" < "),
+            larp_gpu::pipeline::abort_note()
         ));
     }
     const SIGABRT: i32 = 22;
     // SAFETY: the C runtime's `signal` with a handler of the right type.
     unsafe { signal(SIGABRT, on_abort) };
+    // The same in `msvcrt.dll`'s table (loaded now if it is not yet: the
+    // host's D3D12 binds to this one when it loads).
+    // SAFETY: a NUL-terminated name; `signal` there has the C runtime's
+    // signature, called with a handler of the right type.
+    unsafe {
+        let msvcrt = LoadLibraryA(c"msvcrt.dll".as_ptr().cast());
+        let found = if msvcrt.is_null() { None } else { GetProcAddress(msvcrt, c"signal".as_ptr().cast()) };
+        match found {
+            Some(f) => {
+                type Signal = unsafe extern "C" fn(i32, extern "C" fn(i32)) -> usize;
+                let signal: Signal = std::mem::transmute(f);
+                signal(SIGABRT, on_abort);
+            }
+            None => tracing::warn!("host aborts: msvcrt.dll's signal not found, its aborts go unreported"),
+        }
+    }
 }
 
 /// The title's unhandled-exception filter. Ours stands in front of it and

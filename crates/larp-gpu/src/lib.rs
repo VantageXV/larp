@@ -16,7 +16,9 @@
 //! `present` (swap chain).
 
 mod submitzones;
+mod subq;
 pub mod framewaits;
+pub use framewaits::on_inside_report;
 mod framelog;
 #[cfg(feature = "aftermath")]
 mod aftermath;
@@ -28,6 +30,10 @@ mod byteviews;
 mod pix;
 mod gpumarks;
 mod made;
+mod copyahead;
+mod suballoc;
+mod prestage;
+mod heapahead;
 mod heaps;
 mod sparse;
 pub mod cardmem;

@@ -467,12 +467,27 @@ pub(crate) fn submit_begin() {
     mark(api, frame, Kind::SubmitStart);
 }
 
-/// The title presents: the frame its submission ends and its present
-/// begins with, for [`present_end`]; 0 without the mode.
-pub(crate) fn present_begin() -> u64 {
-    let Some(api) = api() else { return 0 };
+/// The title presents: the frame its present is of, taken at the title's
+/// call (with the present on the submit worker, `LARP_PRESENT_ASYNC`, the
+/// title may begin its next frame at the origin event before the worker
+/// presents this one); 0 without the mode. [`present_marks`] marks it.
+pub(crate) fn present_frame() -> u64 {
+    if api().is_none() {
+        return 0;
+    }
     let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
+    frame
+}
+
+/// Right before the host's Present of `frame` ([`present_frame`]): its
+/// submission ends and its present begins. `frame` again, for
+/// [`present_end`].
+pub(crate) fn present_marks(frame: u64) -> u64 {
+    if frame == 0 {
+        return 0;
+    }
+    let Some(api) = api() else { return 0 };
     mark(api, frame, Kind::SubmitEnd);
     mark(api, frame, Kind::PresentStart);
     PRESENTING.store(frame, Relaxed);
@@ -487,7 +502,7 @@ pub(crate) fn presenting() -> u64 {
     if ACTIVE.load(Relaxed) { PRESENTING.load(Relaxed) } else { 0 }
 }
 
-/// The present [`present_begin`] opened has been made.
+/// The present [`present_marks`] opened has been made.
 pub(crate) fn present_end(frame: u64) {
     if frame != 0
         && let Some(api) = api()

@@ -53,7 +53,8 @@ cbuffer Record : register(b0) {
     uint args_offset;
     // Bit 0: a count buffer bounds the records. Bit 2: one dispatch,
     // written as SPLIT records of at most 65,535 groups in x each. Bit 3:
-    // the check below.
+    // the check below. Bits 16-23: dispatch records with that many times
+    // their groups in y (a console group run as that many host groups).
     uint has_count;
     // (In the check: the program's tag.)
     uint count_offset;
@@ -105,6 +106,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         eff_count = 0;
     }
     bool split = (has_count & 4u) != 0;
+    uint scale = (has_count >> 16) & 0xffu;
     if ((has_count & 1u) != 0) {
         eff_count = min(eff_count, count_buf[count_offset / 4u]);
     }
@@ -143,6 +145,15 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         draw_counts = uint2(count, instances);
     } else if (active && rkind == 2) {
         uint3 given = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
+        if (scale > 1u) {
+            // Each console group as `scale` host groups in y: all of them,
+            // or (past what the host runs) none.
+            if (given.y <= 65535u / scale) {
+                given.y = given.y * scale;
+            } else {
+                given = uint3(0, 0, 0);
+            }
+        }
         orig = given;
         uint3 g = min(given, uint3(65535u, 65535u, 65535u));
         // In parts: one dimension, and not the garbage of an argument
@@ -154,7 +165,12 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (g.z != 0 && g.x * g.y > GROUPS / g.z) {
             g = uint3(0, 0, 0);
         }
+        // (a scaled record charges nothing: executed as the title made it,
+        // it would not be clamped at all)
         cost = g.x * g.y * g.z * 64u;
+        if (scale > 1u) {
+            cost = 0;
+        }
         groups = g;
     } else if (active) {
         // Mesh dispatches: the console's are one-dimensional.
@@ -480,8 +496,36 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
     clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
 }
 
+/// Records, in `list`, the copy of the `records` dispatch records `stride`
+/// bytes apart at `src` (as many as the count at `count` says, if given) with
+/// `k` times their groups in y, into a device-local scratch buffer
+/// ([`record_clamp_at`]), for a program whose console group runs as `k` host
+/// groups, one console wave each (`larp_shader::emit::HostShader::split_y`).
+/// The records keep their place, stride and other words; a record whose
+/// groups in y times `k` pass 65,535 runs empty. They charge the list's
+/// budget nothing: as the title made them they would be executed unclamped.
+/// The scratch buffer, and where in it the records are.
+pub(crate) fn bound_scaled(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    (stride, records): (u32, u32),
+    k: u32,
+) -> Option<(ID3D12Resource, u64)> {
+    if !(2..=0xff).contains(&k) {
+        return None;
+    }
+    let spec = (2, stride, records.max(1));
+    let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    let (c, budget) = (clamp()?, list.budget()?);
+    let (dst, at) = list.indirect_slot(bytes)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, k << SCALE_Y_SHIFT).then_some((dst, at))
+}
+
 /// Bits of the clamp's `has_count`.
 const IN_PARTS: u32 = 4;
+/// Where the factor of a dispatch record's groups in y goes ([`bound_scaled`]).
+const SCALE_Y_SHIFT: u32 = 16;
 /// The check of a record executed as made ([`record_check`]).
 #[cfg(feature = "diagnostics")]
 const CHECK: u32 = 8;

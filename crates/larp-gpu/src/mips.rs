@@ -2153,6 +2153,7 @@ pub(crate) fn place_line() {
 /// (`crate::texevents::Hosted::for_loaded`). Its range is noted for this
 /// thread's place ([`placed_pages`]). Never 0.
 pub fn hand_out_loaded(l: &Loaded) -> u64 {
+    let _made = crate::framewaits::made_in_frame(crate::framewaits::Made::Loaded);
     let began = std::time::Instant::now();
     let handle = hand_out_loaded_now(l);
     let us = began.elapsed().as_micros() as u64;
@@ -2318,6 +2319,7 @@ pub(crate) enum AtHandle {
 /// names the handle from here until [`object_gone`] (also when its texture
 /// cannot be made: then it is gone here).
 pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHandle {
+    let _made = crate::framewaits::made_in_frame(crate::framewaits::Made::AtHandle);
     let began = std::time::Instant::now();
     let answer = object_asked_now(handle, words, layout);
     PLACE_TIMES[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);

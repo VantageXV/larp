@@ -337,6 +337,7 @@ mod tests {
                 constant_reads: l.constant_reads,
                 table_cbvs: l.table_cbvs,
                 slot_views: l.slot_views,
+                split_y: 0,
             }
         }
 

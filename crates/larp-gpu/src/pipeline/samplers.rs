@@ -17,6 +17,13 @@
 //! the table's order, and kept ([`prime`]). The places are part of a blob's
 //! name ([`places`]): blobs written before this are not read.
 //!
+//! So is a [`GENERATION`]: blobs with static samplers written by larp 1.2.2
+//! and 1.2.3, before it, are not read either, and their pipelines are
+//! compiled again from the primed order. Only larp's own blob names change:
+//! the serialized root signatures stay byte for byte the same, so the
+//! driver's own shader cache still serves what it holds, and pipelines
+//! without static samplers, AMD, Intel and Wine are as before.
+//!
 //! The same idea as Darner's static sampler order (TrustNo1/Darner,
 //! GPL-3.0-or-later) and its Wine version in larpcity/larp #1008.
 
@@ -60,6 +67,13 @@ const TITLE: [Words; 25] = [
     [0x0, 0x4, 0x4, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     [0x15, 0x3, 0x3, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
 ];
+
+/// Part of the name of every blob with static samplers ([`places`]). Bumped
+/// when a release must pass over the blobs with static samplers written
+/// before it on native Windows NVIDIA, without touching the serialized root
+/// signatures or the driver's own shader cache. The old blobs stay on disk
+/// under names no longer asked for.
+const GENERATION: u32 = 1;
 
 /// The samplers made, by place, and their root signatures: kept, so that the
 /// driver keeps the places.
@@ -107,7 +121,7 @@ pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u
         return Vec::new();
     };
     let mut made = made.lock().unwrap_or_else(|e| e.into_inner());
-    let mut name = b"sampler places".to_vec();
+    let mut places = Vec::with_capacity(samplers.len());
     for s in samplers {
         let w = words(s);
         let place = made.samplers.iter().position(|m| *m == w).unwrap_or_else(|| {
@@ -119,10 +133,23 @@ pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u
             made.samplers.push(w);
             made.samplers.len() - 1
         });
-        name.extend((place as u32).to_le_bytes());
-        if TITLE.get(place) != Some(&w) {
-            name.extend(run().to_le_bytes());
-            RUN_OWN.set(true);
+        places.push((place as u32, (TITLE.get(place) != Some(&w)).then(run)));
+    }
+    encode(&places)
+}
+
+/// The bytes [`places`] gives: the [`GENERATION`], then each place, followed
+/// by this run's number for one not in [`TITLE`]. Nothing for no places.
+fn encode(places: &[(u32, Option<u128>)]) -> Vec<u8> {
+    if places.is_empty() {
+        return Vec::new();
+    }
+    let mut name = b"sampler places".to_vec();
+    name.extend(GENERATION.to_le_bytes());
+    for &(place, run) in places {
+        name.extend(place.to_le_bytes());
+        if let Some(run) = run {
+            name.extend(run.to_le_bytes());
         }
     }
     name
@@ -241,6 +268,31 @@ mod tests {
         assert_eq!(distinct.len(), TITLE.len());
     }
 
+    /// A blob written by larp 1.2.2 or 1.2.3 was named by `"sampler places"`
+    /// and the places alone. With the [`GENERATION`] after the tag, the same
+    /// root signature names another blob, so those are never read; a blob
+    /// with no static samplers keeps its name. (The old bytes cannot come
+    /// back either: under one root signature the sampler count is the same,
+    /// so the new bytes are 4 longer for every stage with samplers than old
+    /// ones without a run's number, and those with one were never read.)
+    #[test]
+    fn generation_passes_over_earlier_blobs() {
+        let root = b"a serialized root signature".as_slice();
+        let named = |places: &[u8]| super::super::blobs::name("compute", &[root, places].concat(), &[b"code"], "");
+        for place in [0u32, 1, 7, 24] {
+            let before = [b"sampler places".as_slice(), &place.to_le_bytes()].concat();
+            let now = encode(&[(place, None)]);
+            assert_eq!(now, [b"sampler places".as_slice(), &GENERATION.to_le_bytes(), &place.to_le_bytes()].concat());
+            assert_ne!(now, before);
+            assert_ne!(named(&now), named(&before));
+        }
+        let two = encode(&[(3, None), (5, None)]);
+        assert_ne!(two, [b"sampler places".as_slice(), &3u32.to_le_bytes(), &5u32.to_le_bytes()].concat());
+        assert_eq!(encode(&[(3, Some(9))]).len(), 14 + 4 + 4 + 16);
+        assert!(encode(&[]).is_empty());
+        assert_eq!(named(&encode(&[])), super::super::blobs::name("compute", root, &[b"code"], ""));
+    }
+
     /// Needs an NVIDIA card on native Windows, where [`prime`] makes the
     /// list: every listed sampler is accepted and has its index as its place;
     /// one not listed gets a name of this run's own. Skipped elsewhere.
@@ -257,15 +309,15 @@ mod tests {
         let _ = take_run_own();
         for (i, w) in TITLE.iter().enumerate() {
             let name = places(device, &[sampler(w)]);
-            assert_eq!(name, [b"sampler places".as_slice(), &(i as u32).to_le_bytes()].concat());
-            assert!(!take_run_own(), "a listed sampler's place is every run's");
+            assert_eq!(
+                name,
+                [b"sampler places".as_slice(), &GENERATION.to_le_bytes(), &(i as u32).to_le_bytes()].concat()
+            );
         }
         let mut other = TITLE[0];
         other[4] = 0.25f32.to_bits();
         let name = places(device, &[sampler(&other)]);
-        assert_eq!(name.len(), 14 + 4 + 16);
-        assert!(take_run_own(), "one not listed has this run's own");
-        assert!(!take_run_own(), "taken");
+        assert_eq!(name.len(), 14 + 4 + 4 + 16);
         assert_eq!(name, places(device, &[sampler(&other)]));
         assert!(take_run_own());
         assert!(places(device, &[]).is_empty());

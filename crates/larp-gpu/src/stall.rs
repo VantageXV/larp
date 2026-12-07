@@ -321,27 +321,33 @@ pub(crate) fn hitch_stacks_start() {
         }
         let most = env("LARP_HITCH_STACKS_MAX", 6);
         let after = env("LARP_HITCH_STACKS_AFTER", 1000);
+        // `LARP_HITCH_STACKS_EVERY=<ms>` (0: once per hitch): the stacks
+        // again while the same frame is held, that long after the last
+        // dump ended (within the run's `LARP_HITCH_STACKS_MAX`).
+        let every = env("LARP_HITCH_STACKS_EVERY", 0);
         let _ = std::thread::Builder::new().name("larp-hitch".into()).spawn(move || {
             let mut frame = crate::frame::current();
             let mut since = std::time::Instant::now();
-            let mut said_this = false;
+            // When the next dump of this frame may come, in ms held.
+            let mut next_at = Some(ms);
             let mut said = 0;
             while said < most {
                 // (A watcher's own period, not a wait for a result.)
                 std::thread::sleep(std::time::Duration::from_millis(10));
                 let now = crate::frame::current();
                 if now != frame {
-                    (frame, since, said_this) = (now, std::time::Instant::now(), false);
+                    (frame, since, next_at) = (now, std::time::Instant::now(), Some(ms));
                     continue;
                 }
                 let held = since.elapsed().as_millis() as u64;
-                if !said_this && held >= ms && frame >= after {
-                    said_this = true;
+                if next_at.is_some_and(|at| held >= at) && frame >= after {
                     said += 1;
                     let Some(dump) = STACKS.get() else { return };
                     tracing::warn!("hitch: no frame begun for {held} ms (frame {frame}); every thread's stack follows");
                     dump();
-                    tracing::warn!("hitch: stacks done after {} ms without a frame", since.elapsed().as_millis());
+                    let done = since.elapsed().as_millis() as u64;
+                    tracing::warn!("hitch: stacks done after {done} ms without a frame");
+                    next_at = (every > 0).then_some(done + every);
                 }
             }
         });

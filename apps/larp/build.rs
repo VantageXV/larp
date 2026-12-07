@@ -61,6 +61,9 @@ fn main() {
 /// top is the 1M-slot form.
 const LARGE_HEAP: &str = "heap-2097152";
 
+/// The `-Od` sidecar tree (`shader_replace::NVIDIA_OD`), laid out as `out` itself.
+const NVIDIA_OD: &str = "nvidia-od";
+
 /// A replacement's stage names and dxc's target profiles.
 const STAGES: [(&str, &str); 4] = [("compute", "cs_6_6"), ("pixel", "ps_6_6"), ("vertex", "vs_6_6"), ("mesh", "ms_6_6")];
 

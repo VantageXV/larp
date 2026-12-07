@@ -173,7 +173,9 @@ const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
 /// Runs `f` with the host list and draw state of a title list, if there
-/// is a host GPU.
+/// is a host GPU. (`#[track_caller]`: the slow-frame line names the list
+/// method of the frame's longest call, `crate::framewaits`.)
+#[track_caller]
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     if this.is_null() {
         return;
@@ -186,6 +188,7 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     let started = std::time::Instant::now();
     // SAFETY: disjoint from `host`; single-threaded per list while recording.
     let state = unsafe { &mut *std::ptr::addr_of_mut!((*ptr).state) };
+    let _inside = crate::framewaits::inside_layer(crate::framewaits::Inside::Record);
     f(list, state);
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
@@ -1404,7 +1407,9 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     // SAFETY: an open list; the ranges lie in the live buffers (checked
     // above), which the list keeps.
     unsafe {
-        if std::sync::Arc::ptr_eq(&from, &to) {
+        // (Two copies that are ranges of one chunk, `crate::suballoc`, are
+        // one host buffer too.)
+        if std::sync::Arc::ptr_eq(&from, &to) || from.buffer == to.buffer {
             // One buffer: through one of the list's own, from the placed card
             // heap to avoid per-copy WDDM CreateCommittedResource paging.
             use windows::Win32::Graphics::Direct3D12::{
@@ -1941,11 +1946,8 @@ extern "system" fn resolve(
         )
     {
         use windows::Win32::Foundation::RECT;
-        use windows::Win32::Graphics::Direct3D12::{
-            D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
-        };
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOLVE_MODE_AVERAGE;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-        use windows::core::Interface;
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
         if unlike(dst, src) {
@@ -1963,15 +1965,15 @@ extern "system" fn resolve(
             if (a.Width, a.Height) == (b.Width, b.Height) {
                 list.list
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
-            } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
-                // The console clips a larger source to the destination.
+            } else {
+                // The console clips a larger source to the destination (`list7` inherits List1).
                 let rect = RECT {
                     left: 0,
                     top: 0,
                     right: a.Width.min(b.Width) as i32,
                     bottom: a.Height.min(b.Height) as i32,
                 };
-                list1.ResolveSubresourceRegion(
+                list.list7.ResolveSubresourceRegion(
                     to,
                     dst_sub,
                     0,
