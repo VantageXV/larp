@@ -760,10 +760,15 @@ pub(crate) fn recheck_after_load() {
         }
         std::thread::sleep(Duration::from_secs(seconds));
         let noted = RECHECK.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
-        let Some(store) = store() else { return };
+        let Some(store) = store() else {
+            tracing::warn!("pipeline blobs (LARP_BLOB_RECHECK): no store of blobs");
+            return;
+        };
+        tracing::info!(noted = noted.len(), "pipeline blobs (LARP_BLOB_RECHECK): starting");
         let began = Instant::now();
         let (mut same, mut differ, mut unread, mut before, mut after) = (0u64, 0u64, 0u64, 0u64, 0u64);
         let mut seen = std::collections::HashSet::new();
+        let (mut asking, mut longest) = (Duration::ZERO, Duration::ZERO);
         for (name, pso) in &noted {
             if !seen.insert(name.as_str()) {
                 continue;
@@ -772,7 +777,22 @@ pub(crate) fn recheck_after_load() {
                 unread += 1;
                 continue;
             };
-            let fresh = match cached_blob(pso) {
+            let asked = Instant::now();
+            let fresh = cached_blob(pso);
+            let took = asked.elapsed();
+            asking += took;
+            longest = longest.max(took);
+            if seen.len() % 500 == 0 {
+                tracing::info!(
+                    done = seen.len(),
+                    of = noted.len(),
+                    s = began.elapsed().as_secs(),
+                    get_cached_blob_ms = asking.as_millis() as u64,
+                    longest_ms = longest.as_millis() as u64,
+                    "pipeline blobs (LARP_BLOB_RECHECK): under way"
+                );
+            }
+            let fresh = match fresh {
                 Ok(fresh) if !fresh.is_empty() => fresh,
                 _ => {
                     unread += 1;
@@ -796,6 +816,8 @@ pub(crate) fn recheck_after_load() {
             before_mb = before / 1_000_000,
             after_mb = after / 1_000_000,
             ms = began.elapsed().as_millis() as u64,
+            get_cached_blob_ms = asking.as_millis() as u64,
+            longest_ms = longest.as_millis() as u64,
             "pipeline blobs (LARP_BLOB_RECHECK): the blobs of pipelines created from theirs, asked again; those that \
              differ written over their entries"
         );

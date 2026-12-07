@@ -2165,7 +2165,7 @@ pub(crate) fn driver_background_after_load() {
         return;
     };
     let asked = asked.trim().to_ascii_lowercase();
-    if !matches!(asked.as_str(), "commit" | "off" | "pin" | "pin1") {
+    if !matches!(asked.as_str(), "commit" | "off" | "pin" | "pin1" | "watch") {
         return;
     }
     // Once: the title may build its render phases again.
@@ -2173,8 +2173,12 @@ pub(crate) fn driver_background_after_load() {
     if ONCE.swap(true, Ordering::Relaxed) {
         return;
     }
-    if asked.starts_with("pin") {
-        pin_driver_background(if asked == "pin1" { 1 } else { 2 });
+    if asked.starts_with("pin") || asked == "watch" {
+        pin_driver_background(match asked.as_str() {
+            "pin1" => 1,
+            "watch" => 0,
+            _ => 2,
+        });
         return;
     }
     let Some(host) = host() else {
@@ -2245,6 +2249,8 @@ pub(crate) fn driver_background_after_load() {
 /// `SetBackgroundProcessingMode`, is refused outside Windows' developer
 /// mode.) The work is the same, only slower to end. `pin1`: the last
 /// logical processor alone. Once a minute the CPU time they took is logged.
+/// `watch` (`processors` 0): that log alone, with the pipelines created since
+/// the start and in play, the threads left where they are.
 fn pin_driver_background(processors: u32) {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, LocalFree};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -2263,7 +2269,7 @@ fn pin_driver_background(processors: u32) {
             mask |= 1 << bit;
         }
     }
-    if mask == 0 || mask == process {
+    if processors > 0 && (mask == 0 || mask == process) {
         tracing::info!(process = format_args!("{process:#x}"), "driver background work (LARP_DRIVER_BACKGROUND=pin): too few processors, left as it is");
         return;
     }
@@ -2302,7 +2308,7 @@ fn pin_driver_background(processors: u32) {
                         if !thread.is_null() {
                             if name_of(thread).starts_with("D3D Background Thread") {
                                 // SAFETY: an open thread of ours.
-                                if unsafe { SetThreadAffinityMask(thread, mask) } != 0 {
+                                if processors == 0 || unsafe { SetThreadAffinityMask(thread, mask) } != 0 {
                                     // Kept open to read its times.
                                     pinned.insert(id, thread as usize);
                                     // SAFETY: as below.
@@ -2332,8 +2338,15 @@ fn pin_driver_background(processors: u32) {
                 let total: u64 = pinned.values().map(|&t| thread_cpu_100ns(t)).sum();
                 // The first round only takes what they took before.
                 if rounds > 1 {
+                    let (in_play_blob, in_play_compiled) = crate::pipeline::blobs::in_play_counts();
                     tracing::info!(
                         threads = pinned.len(),
+                        pinned = processors > 0,
+                        loaded_with_blob = crate::pipeline::blobs::LOADED.load(Ordering::Relaxed),
+                        made_without = crate::pipeline::blobs::MADE.load(Ordering::Relaxed),
+                        in_play_from_blob = in_play_blob.n,
+                        in_play_from_blob_ms = format_args!("{:.0}", in_play_blob.total_ms),
+                        in_play_compiled = in_play_compiled.n,
                         cpu_s = format_args!("{:.1}", (total - last_total.min(total)) as f64 / 1e7),
                         "driver background work (LARP_DRIVER_BACKGROUND=pin): CPU time its threads took in the last minute"
                     );
