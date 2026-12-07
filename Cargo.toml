@@ -85,14 +85,14 @@ inherits = "release"
 inherits = "release"
 
 # The experimental build: whole-program optimisation (`cargo build --profile exp -p larp`).
-# Built for this PC's processor with its AVX family left off:
-#   RUSTFLAGS="-C target-cpu=native -C target-feature=-avx"
-# The title's code calls into ours from the middle of its own functions
-# (`subrender`'s cells and views, `larp_loader`'s thunks, `hooks`), where
-# the thunks keep only the low halves of xmm0-xmm5. Code built with AVX
-# writes vector registers VEX-encoded and ends with `vzeroupper`, which
-# clears the upper halves of every ymm register the title may still hold;
-# SSE-encoded code (what a plain build emits) leaves them as they were.
+# No `-C target-cpu`: the title's code calls into ours from the middle of
+# its own functions (`subrender`'s cells and views, `larp_loader`'s thunks,
+# `hooks`), where the thunks keep only the low halves of xmm0-xmm5. Code
+# built with AVX (`target-cpu=native` on this PC) writes vector registers
+# VEX-encoded and ends functions with `vzeroupper`, which clears the upper
+# halves of every ymm register the title may still hold; the plain build's
+# SSE-encoded code leaves them as they were. (A native build measured no
+# faster anyway.)
 [profile.exp]
 inherits = "release"
 lto = "fat"
