@@ -380,6 +380,19 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     }
 }
 
+/// The story menu's share of a poll (`crate::modmenu`): F4 always, and while
+/// it is open the keys and pad buttons it is driven with, are not given to
+/// the title (nor to the keyboard's stand-in pad).
+fn story_menu(mut pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState>) {
+    let held: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+    let taken = crate::modmenu::input(&held, pad.buttons);
+    if !taken.keys.is_empty() {
+        keys.retain(|k| !taken.keys.contains(&k.virtual_key));
+    }
+    pad.buttons &= !taken.buttons;
+    (pad, keys)
+}
+
 /// The performance panel's key, F9 (`larp_gpu::overlay::perf`): each
 /// press shows or hides the panel. The title is not given the key.
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
@@ -841,7 +854,8 @@ impl Hub {
         if let Some(ps) = hid_ps_pad {
             host_pad = with_keys(host_pad, &ps);
         }
-        let (pad, keys) = held_at_menu(menu_input(host_pad, perf_key(keys)));
+        let (host_pad, keys) = story_menu(host_pad, perf_key(keys));
+        let (pad, keys) = held_at_menu(menu_input(host_pad, keys));
         let events = self.state().poll(&self.devices, pad, keys);
         stats::polled();
         self.deliver(events);

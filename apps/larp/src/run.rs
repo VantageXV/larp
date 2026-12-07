@@ -290,6 +290,9 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // The story menu (F4; build 1.0.2.1 only, `LARP_MODMENU=0` turns it off).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::modmenu::install(&hash, image.base()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
