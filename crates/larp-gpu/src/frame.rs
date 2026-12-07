@@ -157,7 +157,14 @@ pub(crate) extern "system" fn wait(
         std::thread::sleep(limit);
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
+        // An event that has happened already answers at once: `sleep` of
+        // nothing is a `Sleep(0)`, which hands the rest of the title's
+        // time slice to any other ready thread while the CPU is busy. (A
+        // poll that times out still yields, as before: the title may poll
+        // in a loop.)
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
+        }
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
