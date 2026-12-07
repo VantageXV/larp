@@ -1717,6 +1717,93 @@ fn vkd3d_reports_faults() -> Option<String> {
         .then_some(config)
 }
 
+/// `LARP_DRIVER_BACKGROUND`: what the runtime's background work (the driver
+/// compiling shaders again on its "D3D Background Thread"s, `create`) may do
+/// once the title's render phases are built (`pipeline::make::wait_until_all_made`):
+/// - unset or `allowed`: as before, left to the driver;
+/// - `commit`: the driver asked to finish what it measured at high priority
+///   (`D3D12_MEASUREMENTS_ACTION_COMMIT_RESULTS_HIGH_PRIORITY`), and then to
+///   do no more (`D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK`);
+/// - `off`: no more background work from then on.
+///
+/// In play those threads took two to three cores of eight, minutes after
+/// the load, while the recording threads ran short of them. Shaders compile
+/// to what they compute either way: the picture is the same.
+pub(crate) fn driver_background_after_load() {
+    let Ok(asked) = std::env::var("LARP_DRIVER_BACKGROUND") else {
+        return;
+    };
+    let asked = asked.trim().to_ascii_lowercase();
+    if !matches!(asked.as_str(), "commit" | "off") {
+        return;
+    }
+    // Once: the title may build its render phases again.
+    static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if ONCE.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let Some(host) = host() else {
+        return;
+    };
+    let Ok(device) = host.device.cast::<ID3D12Device6>() else {
+        tracing::warn!("driver background work (LARP_DRIVER_BACKGROUND): no ID3D12Device6, left as it is");
+        return;
+    };
+    let off = |device: &ID3D12Device6| {
+        // SAFETY: a live device; no event, no measurement asked back.
+        let r = unsafe {
+            device.SetBackgroundProcessingMode(
+                D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+                None,
+                None,
+            )
+        };
+        tracing::info!(ok = r.is_ok(), "driver background work (LARP_DRIVER_BACKGROUND): off from now on");
+    };
+    if asked == "off" {
+        off(&device);
+        return;
+    }
+    // SAFETY: an auto-reset event, unnamed, not signaled.
+    let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+        off(&device);
+        return;
+    };
+    let started = std::time::Instant::now();
+    // SAFETY: a live device and event; the event outlives the call (it is
+    // waited for below, then closed).
+    let r = unsafe {
+        device.SetBackgroundProcessingMode(
+            D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED,
+            D3D12_MEASUREMENTS_ACTION_COMMIT_RESULTS_HIGH_PRIORITY,
+            Some(event),
+            None,
+        )
+    };
+    let raw = event.0 as usize;
+    let spawned = std::thread::Builder::new().name("larp-driver-background".into()).spawn(move || {
+        let event = HANDLE(raw as *mut std::ffi::c_void);
+        if r.is_ok() {
+            // SAFETY: our event. (At most a minute: then it is turned off as it stands.)
+            unsafe { WaitForSingleObject(event, 60_000) };
+        }
+        tracing::info!(
+            committed = r.is_ok(),
+            ms = started.elapsed().as_millis() as u64,
+            "driver background work (LARP_DRIVER_BACKGROUND=commit): what it measured is committed"
+        );
+        off(&device);
+        // SAFETY: our event, waited for.
+        unsafe { windows::Win32::Foundation::CloseHandle(event).ok() };
+    });
+    if spawned.is_err() {
+        tracing::warn!("driver background work (LARP_DRIVER_BACKGROUND): no thread to wait on, left as it is");
+    }
+}
+
+/// The host GPU, created on first use; `None` without one (a run then
+/// behaves as before: nothing executes).
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
 
 /// The host GPU, created on first use; `None` without one (a run then
