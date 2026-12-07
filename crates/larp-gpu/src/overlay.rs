@@ -144,15 +144,17 @@ impl Panel {
 
 /// A place a panel is drawn at, each with a panel of its own: the middle
 /// of the output (the menu's, [`show`]), its top left corner
-/// ([`show_in_corner`]) and the middle of its top ([`show_at_top`]).
+/// ([`show_in_corner`]), the middle of its top ([`show_at_top`]) and its
+/// left edge halfway down (the story menu's, [`show_side`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
+    Side = 3,
 }
 
-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
+const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Side];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -173,7 +175,7 @@ enum Content {
     Painted(Painter),
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -242,6 +244,17 @@ pub(crate) fn show_at_top(panel: Panel) {
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
     take_away(Place::Top);
+}
+
+/// Shows `panel` at the left edge, halfway down, from the next present on,
+/// in place of the one shown there (the story menu, `larp_hle::modmenu`).
+pub fn show_side(panel: Panel) {
+    put(Place::Side, panel);
+}
+
+/// Shows no panel at the left edge from the next present on.
+pub fn hide_side() {
+    take_away(Place::Side);
 }
 
 /// Runs `job` on the overlay's own thread, in the order given: the work of
@@ -317,6 +330,12 @@ impl Look {
     /// The corner panel's: closer set, with no line around it.
     fn corner(scale: f32) -> Look {
         Look { scale, margin: 12, row: 22, border: false }
+    }
+
+    /// The story menu's at the left edge: set as the corner's, with a line
+    /// around it.
+    fn side(scale: f32) -> Look {
+        Look { scale, margin: 12, row: 24, border: true }
     }
 
     /// A length before scaling, in the picture's pixels.
@@ -980,7 +999,13 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    /// The story menu's scale: the corner's and a third (1 at 96 DPI), in
+    /// eighths.
+    fn side_scale(back_height: u32) -> f32 {
+        ((corner_scale(back_height) * 4.0 / 3.0 * 8.0).round() / 8.0).clamp(0.5, 5.0)
+    }
+
+    static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
 
     /// A place's picture drawn on the overlay's thread, for `output`,
     /// waiting for the present to take it; `encoded` its rows in the
@@ -993,9 +1018,9 @@ mod copy {
         encoded: Vec<u8>,
     }
 
-    static READY: [Mutex<Option<Ready>>; 3] = [const { Mutex::new(None) }; 3];
+    static READY: [Mutex<Option<Ready>>; 4] = [const { Mutex::new(None) }; 4];
     /// A picture of the place is being drawn on the overlay's thread.
-    static MAKING: [std::sync::atomic::AtomicBool; 3] = [const { std::sync::atomic::AtomicBool::new(false) }; 3];
+    static MAKING: [std::sync::atomic::AtomicBool; 4] = [const { std::sync::atomic::AtomicBool::new(false) }; 4];
 
     /// `panel` drawn for `place` on an output `width` x `height`, made
     /// `squeeze_by` as wide and high, and how far it stands in from the
@@ -1009,6 +1034,13 @@ mod copy {
             }
             Place::Corner | Place::Top => {
                 let look = Look::corner(corner_scale(height));
+                let (w, h) = size(panel, &look);
+                (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
+                (raster(panel, look), look.px(CORNER_INSET))
+            }
+            Place::Side => {
+                // A third larger than the corner's text: read while playing.
+                let look = Look::side(side_scale(height));
                 let (w, h) = size(panel, &look);
                 (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
                 (raster(panel, look), look.px(CORNER_INSET))
@@ -1167,6 +1199,7 @@ mod copy {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
             Place::Top => ((width - f.Width) / 2, inset),
+            Place::Side => (inset, ((height - f.Height) / 2).max(inset)),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.

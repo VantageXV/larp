@@ -38,6 +38,7 @@ mod registry;
 pub mod rainrange;
 pub mod runtime;
 pub mod mapmouse;
+pub mod modmenu;
 pub mod settings;
 pub mod vehicle;
 pub mod workers;

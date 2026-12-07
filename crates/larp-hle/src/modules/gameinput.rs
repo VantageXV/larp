@@ -451,6 +451,24 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
+/// The story menu's share of a poll (`crate::modmenu`): F4 always, and while
+/// it is open the keys and pad buttons it is driven with, are not given to
+/// the title (nor to the keyboard's stand-in pad).
+fn story_menu(mut pads: [Option<PadState>; PADS], mut keys: Vec<KeyState>) -> ([Option<PadState>; PADS], Vec<KeyState>) {
+    let held: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+    let buttons = pads.iter().flatten().fold(0u32, |all, p| all | p.buttons);
+    let taken = crate::modmenu::input(&held, buttons);
+    if !taken.keys.is_empty() {
+        keys.retain(|k| !taken.keys.contains(&k.virtual_key));
+    }
+    if taken.buttons != 0 {
+        for pad in pads.iter_mut().flatten() {
+            pad.buttons &= !taken.buttons;
+        }
+    }
+    (pads, keys)
+}
+
 /// Diagnostics: F7 captures the next frame with its targets
 /// (`larp_gpu::capture::key`); F8, while the pass recorder is on
 /// (`larp_gpu::passrec`), starts or stops its continuous recording. The
@@ -960,6 +978,7 @@ impl Hub {
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let keys = perf_key(keys);
+        let (pads, keys) = story_menu(pads, keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
