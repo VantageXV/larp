@@ -15,6 +15,16 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+/// The process's Rust heap: `mimalloc`, not the system heap. Shader
+/// translation allocates heavily on every worker at once, and on the
+/// system heap fourteen threads translated a sample of the title's
+/// shaders at 78 a second where `mimalloc` reached 105 (one thread: 16
+/// against 24 a second). Diagnostics builds count every block in
+/// front of the same allocator (`copystat.rs`).
+#[cfg(not(feature = "diagnostics"))]
+#[global_allocator]
+static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod submitzones;
 pub mod framewaits;
 mod framelog;

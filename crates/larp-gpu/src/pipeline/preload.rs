@@ -45,7 +45,12 @@ pub(crate) fn containers<'a>(containers: impl Iterator<Item = &'a [u8]>) -> (u64
     if let Some(first) = containers.first() {
         one(first);
     }
-    let rest = containers.get(1..).unwrap_or(&[]);
+    // The longest first: one translation can take ten seconds and more,
+    // and one of those taken last holds the load with every other thread
+    // done. A container's length stands in for its work.
+    let mut rest: Vec<&[u8]> = containers.get(1..).unwrap_or(&[]).to_vec();
+    rest.sort_by_key(|c| std::cmp::Reverse(c.len()));
+    let rest = rest.as_slice();
     let next = AtomicUsize::new(0);
     let take = || {
         loop {
