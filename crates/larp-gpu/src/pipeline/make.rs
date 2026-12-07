@@ -1507,6 +1507,7 @@ pub fn wait_until_all_made() {
         "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
     );
     crate::host::driver_background_after_load();
+    super::blobs::recheck_after_load();
 }
 
 /// Pipelines made of those ever queued (by workers and by title threads).

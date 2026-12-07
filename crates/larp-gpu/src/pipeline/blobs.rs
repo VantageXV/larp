@@ -714,7 +714,95 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    pipeline_in(store(), name, kind, create, cached_blob)
+    let made = pipeline_in(store(), name, kind, create, cached_blob);
+    if let Ok(pso) = &made {
+        recheck_note(name, pso);
+    }
+    made
+}
+
+/// `LARP_BLOB_RECHECK=<s>` (testing): each pipeline created from its blob is
+/// noted ([`recheck_note`]), and `s` seconds after the title's render phases
+/// are built the host is asked for each one's blob again
+/// ([`recheck_after_load`]); one that differs from its entry is written
+/// over it. The driver's "D3D Background Thread"s compile for minutes
+/// after a load from blobs (`crate::host`, `LARP_DRIVER_BACKGROUND`): this
+/// finds whether what they compile reaches the blob, and keeps it if so.
+fn recheck_seconds() -> Option<u64> {
+    static ON: OnceLock<Option<u64>> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_BLOB_RECHECK").ok()?.trim().parse().ok())
+}
+
+/// The pipelines created from their blobs so far, until the recheck takes them.
+static RECHECK: Mutex<Option<Vec<(String, ID3D12PipelineState)>>> = Mutex::new(Some(Vec::new()));
+
+fn recheck_note(name: &str, pso: &ID3D12PipelineState) {
+    if recheck_seconds().is_none() || LAST.get().0 != Outcome::Loaded {
+        return;
+    }
+    if let Some(noted) = RECHECK.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        noted.push((name.to_owned(), pso.clone()));
+    }
+}
+
+/// Starts the recheck ([`recheck_seconds`]) once the render phases are built.
+pub(crate) fn recheck_after_load() {
+    let Some(seconds) = recheck_seconds() else { return };
+    static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if ONCE.swap(true, Relaxed) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("larp-blob-recheck".into()).spawn(move || {
+        // SAFETY: a plain call on our own thread.
+        unsafe {
+            use windows::Win32::System::Threading::*;
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+        std::thread::sleep(Duration::from_secs(seconds));
+        let noted = RECHECK.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+        let Some(store) = store() else { return };
+        let began = Instant::now();
+        let (mut same, mut differ, mut unread, mut before, mut after) = (0u64, 0u64, 0u64, 0u64, 0u64);
+        let mut seen = std::collections::HashSet::new();
+        for (name, pso) in &noted {
+            if !seen.insert(name.as_str()) {
+                continue;
+            }
+            let Found::Blob(disk) = read(store, name) else {
+                unread += 1;
+                continue;
+            };
+            let fresh = match cached_blob(pso) {
+                Ok(fresh) if !fresh.is_empty() => fresh,
+                _ => {
+                    unread += 1;
+                    continue;
+                }
+            };
+            if *disk == *fresh {
+                same += 1;
+                continue;
+            }
+            differ += 1;
+            before += disk.len() as u64;
+            after += fresh.len() as u64;
+            keep(store, name, fresh, true);
+        }
+        tracing::info!(
+            noted = seen.len(),
+            same,
+            differ,
+            unread,
+            before_mb = before / 1_000_000,
+            after_mb = after / 1_000_000,
+            ms = began.elapsed().as_millis() as u64,
+            "pipeline blobs (LARP_BLOB_RECHECK): the blobs of pipelines created from theirs, asked again; those that \
+             differ written over their entries"
+        );
+    });
+    if spawned.is_err() {
+        tracing::warn!("pipeline blobs (LARP_BLOB_RECHECK): no thread for the recheck");
+    }
 }
 
 fn pipeline_in<T>(
