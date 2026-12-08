@@ -175,9 +175,22 @@ fn status(text: &str) {
     }
 }
 
-/// The variants found for a model.
+/// The variants found for a model: the ones its vehicles list, then the
+/// game's other presets for it (police, mission and one-off builds), which
+/// the list leaves out.
 fn presets(model: usize, list: Vec<u32>) {
-    menu().presets.insert(model, list);
+    menu().presets.insert(model, with_named(model, list));
+}
+
+/// `list` and, after it, the named presets whose id names `model`'s model.
+fn with_named(model: usize, mut list: Vec<u32>) -> Vec<u32> {
+    let name = models::MODELS[model].name;
+    for &(hash, _, of) in names::PRESET_NAMES {
+        if of == name && !list.contains(&hash) {
+            list.push(hash);
+        }
+    }
+    list
 }
 
 fn saved_places(list: Vec<[f32; 3]>) {
@@ -194,7 +207,7 @@ fn spawnable_class(class: &str) -> bool {
 }
 
 fn preset_names() -> std::collections::HashMap<u32, &'static str> {
-    names::PRESET_NAMES.iter().copied().collect()
+    names::PRESET_NAMES.iter().map(|&(hash, name, _)| (hash, name)).collect()
 }
 
 /// Places the detour that runs the menu's work, if the image at `base` is
@@ -504,5 +517,17 @@ mod tests {
         let police = menu::joaat("VEHICLEPRESET_TEMPESTA_EXCON_POLICE_OCEANBEACH_PRESET1");
         assert_eq!(names.get(&police), Some(&"Valiant Tempesta (police)"));
         assert!(names.values().all(|n| !n.trim().is_empty()));
+    }
+
+    #[test]
+    fn a_models_named_presets_follow_the_ones_its_vehicles_list() {
+        let tempesta = models::MODELS.iter().position(|m| m.name == "tempesta").expect("in the list");
+        let police = menu::joaat("VEHICLEPRESET_TEMPESTA_EXCON_POLICE_OCEANBEACH_PRESET1");
+        let gold = menu::joaat("VEHICLEPRESET_TEMPESTA_AMB_STOLENBLING_PRESET1");
+        let list = with_named(tempesta, vec![0x015C_91B5, gold]);
+        assert_eq!(list[..2], [0x015C_91B5, gold]);
+        assert!(list.contains(&police));
+        assert_eq!(list.len(), 5, "the four named Tempestas, the listed one once");
+        assert!(names::PRESET_NAMES.iter().all(|&(_, _, of)| models::MODELS.iter().any(|m| m.name == of)));
     }
 }
