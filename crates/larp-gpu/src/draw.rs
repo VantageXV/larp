@@ -7534,7 +7534,10 @@ fn groups_of(p: &HostPipeline, threads: [u32; 3]) -> [u32; 3] {
         );
         return threads;
     };
-    std::array::from_fn(|d| threads[d].div_ceil(group[d]))
+    // A console group run as `k` host groups (`split_y`): the translated group is one console
+    // wave's rows; the threads are counted in console groups, `k` times as many rows.
+    let k = split_y(p).max(1);
+    std::array::from_fn(|d| threads[d].div_ceil(if d == 1 { group[d] * k } else { group[d] }))
 }
 
 /// Diagnostics: indirect dispatches of programs with a group base executed
