@@ -62,6 +62,13 @@ const DATA_HEAP: usize = 0x0AB8_3EC0;
 /// A frame with the menu open in which the preview is wanted for this long
 /// (frames) before it is made: scrolling makes none.
 const PREVIEW_SETTLE: u32 = 12;
+/// How high a preview's origin stands over the ground until its own is read.
+const PREVIEW_LIFT: f32 = 0.6;
+/// How far behind the player the gameplay camera usually is: the preview
+/// stands this much further from the camera than [`preview_distance`].
+const CAMERA_BEHIND: f32 = 4.0;
+/// Frames after a spawn at which it is checked again for being under the ground.
+const GROUND_CHECKS: [u32; 2] = [20, 90];
 /// How far ahead of the player the preview stands, by class.
 fn preview_distance(class: &str) -> f32 {
     match class {
@@ -348,6 +355,8 @@ struct Preview {
     entity: Ent,
     preset: Option<u32>,
     heading: f32,
+    /// How far the vehicle's origin stands above the ground when on its wheels.
+    lift: f32,
 }
 
 /// A teleport waiting for the ground to load under the target.
@@ -389,6 +398,8 @@ struct Game {
     /// A preview not to make again until the menu points elsewhere (the one just driven away).
     spent: Option<(usize, Option<u32>)>,
     last_spawned: Option<Ent>,
+    /// A vehicle just spawned, checked again for being under the ground, and since which frame.
+    grounding: Option<(Ent, u32, usize)>,
     landing: Option<Landing>,
     saved: Vec<Place>,
     /// Presets by model key, as read from a vehicle of the model.
@@ -435,6 +446,7 @@ impl Game {
                 self.set_garage(None);
             }
             self.land(frame);
+            self.check_grounding(frame);
             self.finish_creation(frame, block, &wants, me);
             self.keep_preview(frame, &wants, me);
             self.start_creation(frame, block);
@@ -700,10 +712,15 @@ impl Game {
                 release_preview(p.entity);
                 ready(p.entity, wants, me, wants.spawn_inside);
                 self.last_spawned = Some(p.entity);
+                self.grounding = Some((p.entity, frame, 0));
                 super::status(&format!("{label} is yours"));
                 return;
             }
-            let place = ahead(me, 5.0, 0.0);
+            let mut place = ahead(me, 5.0, 0.0);
+            // Made on the ground there, not at the player's height.
+            if let Some(g) = ground_near(place.at[0], place.at[1], place.at[2]) {
+                place.at[2] = g + 1.0;
+            }
             self.asked = Some(Asked {
                 purpose: Purpose::Drive { model, preset, inside: wants.spawn_inside },
                 place,
@@ -817,11 +834,15 @@ impl Game {
                         return;
                     }
                     on(N::SetVehicleOnGroundProperly, entity, &[0, 0, 0]);
+                    let lift = lift_of(entity);
                     on(N::FreezeEntityPosition, entity, &[1]);
+                    // No collision until it is spawned: nothing bumps into it, it into nothing.
+                    on(N::SetEntityCollision, entity, &[0, 0, 0]);
                     on(N::SetEntityInvincible, entity, &[1]);
                     on(N::SetVehicleDoorsLocked, entity, &[2]);
                     let heading = ret_f32(on(N::GetEntityHeading, entity, &[])[0]);
-                    let mut preview = Preview { model, entity, preset: None, heading };
+                    let mut preview = Preview { model, entity, preset: None, heading, lift };
+                    hold_in_front(me, &preview);
                     self.learn_presets(model, entity);
                     if let Some(preset) = wants.preview.and_then(|(_, p)| p) {
                         on(N::ApplyVehiclePreset, entity, &[preset as u64]);
@@ -837,6 +858,7 @@ impl Game {
                     }
                     ready(entity, wants, me, inside);
                     self.last_spawned = Some(entity);
+                    self.grounding = Some((entity, frame, 0));
                     super::status(&format!("{} is yours", models::MODELS[model].label));
                 }
             }
@@ -884,6 +906,9 @@ impl Game {
                     }
                     if let Some(p) = self.preview.as_mut() {
                         p.heading = (p.heading + 1.2) % 360.0;
+                        let p = *p;
+                        // Held at the same distance in front of the camera each frame.
+                        hold_in_front(me, &p);
                         on(N::SetEntityHeading, p.entity, &[f(p.heading)]);
                     }
                 }
@@ -891,8 +916,9 @@ impl Game {
             let Some(((model, _), since)) = self.wanted else { return };
             let busy = self.asked.is_some() || self.running.is_some();
             if self.preview.is_none() && !busy && frame.wrapping_sub(since) >= PREVIEW_SETTLE {
-                let distance = preview_distance(models::MODELS[model].class);
-                self.asked = Some(Asked { purpose: Purpose::Preview { model }, place: ahead(me, distance, 180.0), since: frame });
+                let at = preview_spot(me, model, PREVIEW_LIFT);
+                let place = Place { at, heading: (camera_yaw(me) + 180.0).rem_euclid(360.0) };
+                self.asked = Some(Asked { purpose: Purpose::Preview { model }, place, since: frame });
             }
         }
     }
@@ -937,6 +963,26 @@ impl Game {
             on(N::FreezeEntityPosition, who, &[1]);
             self.landing = Some(Landing { entity: who, x, y, fallback_z: z, back, since: frame });
             super::status("Teleporting...");
+        }
+    }
+
+    /// Checks a vehicle just spawned again, once the physics had it, for
+    /// having sunk under the ground.
+    ///
+    /// # Safety
+    /// As [`Game::tick`].
+    unsafe fn check_grounding(&mut self, frame: u32) {
+        let Some((v, since, next)) = self.grounding else { return };
+        // SAFETY: (all calls below) as this function's.
+        unsafe {
+            if next >= GROUND_CHECKS.len() || !exists(v) {
+                self.grounding = None;
+                return;
+            }
+            if frame.wrapping_sub(since) >= GROUND_CHECKS[next] {
+                lift_above_ground(v);
+                self.grounding = Some((v, since, next + 1));
+            }
         }
     }
 
@@ -1068,18 +1114,175 @@ unsafe fn ahead(me: Ent, distance: f32, turn: f32) -> Place {
     // SAFETY: (all calls below) forwarded.
     unsafe {
         let at = coords(me);
-        let yaw = if natives::has(N::GetGameplayCamRot) {
+        let yaw = camera_yaw(me);
+        let (x, y) = along(at, yaw, distance);
+        Place { at: [x, y, at[2]], heading: (yaw + turn).rem_euclid(360.0) }
+    }
+}
+
+/// `distance` from `at` along `yaw` (heading 0 faces north, +y, turning
+/// left as it grows).
+fn along(at: [f32; 3], yaw: f32, distance: f32) -> (f32, f32) {
+    let rad = yaw.to_radians();
+    (at[0] - rad.sin() * distance, at[1] + rad.cos() * distance)
+}
+
+/// The way the gameplay camera faces (the player's heading without it).
+///
+/// # Safety
+/// As [`natives::call`].
+unsafe fn camera_yaw(me: Ent) -> f32 {
+    // SAFETY: (all calls below) forwarded.
+    let yaw = unsafe {
+        if natives::has(N::GetGameplayCamRot) {
             ret_vec3(natives::call(N::GetGameplayCamRot, &[2]))[2]
         } else {
             ret_f32(on(N::GetEntityHeading, me, &[])[0])
-        };
-        let yaw = if yaw.is_finite() { yaw } else { 0.0 };
-        let rad = yaw.to_radians();
-        // Heading 0 faces north (+y), turning left as it grows.
-        let x = at[0] - rad.sin() * distance;
-        let y = at[1] + rad.cos() * distance;
-        Place { at: [x, y, at[2]], heading: (yaw + turn).rem_euclid(360.0) }
+        }
+    };
+    if yaw.is_finite() { yaw } else { 0.0 }
+}
+
+/// Where the gameplay camera is (the player's position without it).
+///
+/// # Safety
+/// As [`natives::call`].
+unsafe fn camera_at(me: Ent) -> [f32; 3] {
+    // SAFETY: (all calls below) forwarded.
+    unsafe {
+        let mine = coords(me);
+        if !natives::has(N::GetGameplayCamCoord) {
+            return mine;
+        }
+        let cam = ret_vec3(natives::call(N::GetGameplayCamCoord, &[]));
+        // A camera far from the player (a cutscene's, or none yet) is not followed.
+        let near = cam.iter().all(|c| c.is_finite())
+            && (cam[0] - mine[0]).hypot(cam[1] - mine[1]) < 30.0
+            && (cam[2] - mine[2]).abs() < 30.0;
+        if near { cam } else { mine }
     }
+}
+
+/// The ground's height under (x, y), probed downward from `from`.
+///
+/// # Safety
+/// As [`natives::call`].
+unsafe fn ground_z(x: f32, y: f32, from: f32) -> Option<f32> {
+    if !natives::has(N::GetGroundZAndNormal) {
+        return None;
+    }
+    let mut ground = [0f32; 16];
+    let mut normal = [0f32; 16];
+    let probe = vec3(x, y, from);
+    // SAFETY: forwarded; the command writes a float to each buffer.
+    let found = unsafe {
+        natives::call(N::GetGroundZAndNormal, &[probe[0], probe[1], ground.as_mut_ptr() as u64, normal.as_mut_ptr() as u64])
+    }[0] as u32
+        != 0;
+    (found && ground[0].is_finite() && ground[0] > -500.0 && ground[0] <= from).then_some(ground[0])
+}
+
+/// The ground under (x, y) near height `z`: probed from a little above it
+/// first (so a road under a bridge is not taken for the bridge), then from
+/// higher up.
+///
+/// # Safety
+/// As [`natives::call`].
+unsafe fn ground_near(x: f32, y: f32, z: f32) -> Option<f32> {
+    for lift in [3.0, 25.0, 150.0] {
+        // SAFETY: forwarded.
+        if let Some(g) = unsafe { ground_z(x, y, z + lift) } {
+            return Some(g);
+        }
+    }
+    None
+}
+
+/// How high a vehicle's origin stands above the ground: read once it was put
+/// on its wheels, kept within reason.
+///
+/// # Safety
+/// As [`natives::call`].
+unsafe fn lift_of(v: Ent) -> f32 {
+    // SAFETY: (all calls below) forwarded.
+    unsafe {
+        let at = coords(v);
+        match ground_near(at[0], at[1], at[2]) {
+            Some(g) if (0.05..4.0).contains(&(at[2] - g)) => at[2] - g,
+            _ => PREVIEW_LIFT,
+        }
+    }
+}
+
+/// Where the preview of `model` stands: a fixed distance in front of the
+/// camera, on the ground there (boats at the player's height: the ground
+/// under water is the bottom).
+///
+/// # Safety
+/// As [`natives::call`].
+unsafe fn preview_spot(me: Ent, model: usize, lift: f32) -> [f32; 3] {
+    // SAFETY: (all calls below) forwarded.
+    unsafe {
+        let class = models::MODELS[model].class;
+        let cam = camera_at(me);
+        let mine = coords(me);
+        let (x, y) = along(cam, camera_yaw(me), preview_distance(class) + CAMERA_BEHIND);
+        let z = if class == "Boat" {
+            mine[2]
+        } else {
+            match ground_near(x, y, mine[2]) {
+                Some(g) if (g - mine[2]).abs() < 40.0 => g + lift,
+                _ => mine[2] + lift,
+            }
+        };
+        [x, y, z]
+    }
+}
+
+/// The preview put at its spot in front of the camera.
+///
+/// # Safety
+/// As [`natives::call`].
+unsafe fn hold_in_front(me: Ent, p: &Preview) {
+    // SAFETY: (all calls below) forwarded.
+    unsafe {
+        let at = preview_spot(me, p.model, p.lift);
+        if natives::has(N::SetEntityCoordsNoOffset) {
+            let v = vec3(at[0], at[1], at[2]);
+            on(N::SetEntityCoordsNoOffset, p.entity, &[v[0], v[1], 0, 0, 0, f(0.0)]);
+        } else {
+            put(p.entity, at);
+        }
+    }
+}
+
+/// A vehicle found under the ground put back on it: true if it was moved.
+///
+/// # Safety
+/// As [`natives::call`].
+unsafe fn lift_above_ground(v: Ent) -> bool {
+    // SAFETY: (all calls below) forwarded.
+    unsafe {
+        let at = coords(v);
+        // Probed from just above the car first: ground found there, above its
+        // origin, is ground it sank into (and a bridge overhead is not taken
+        // for it). Nothing under it at all: it fell through, so from high up.
+        let Some(g) = ground_z(at[0], at[1], at[2] + 2.5).or_else(|| ground_z(at[0], at[1], at[2] + 60.0)) else {
+            return false;
+        };
+        if !under_ground(at[2], g) {
+            return false;
+        }
+        tracing::info!(z = at[2], ground = g, "story menu: a spawned vehicle was under the ground; put back on it");
+        put(v, [at[0], at[1], g + 1.0]);
+        on(N::SetVehicleOnGroundProperly, v, &[0, 0, 0]);
+        true
+    }
+}
+
+/// Whether a vehicle whose origin is at `z` is under ground found at `ground`.
+fn under_ground(z: f32, ground: f32) -> bool {
+    z < ground - 0.25
 }
 
 /// The indestructible vehicle options on `v`.
@@ -1116,6 +1319,7 @@ unsafe fn delete(v: Ent) {
 unsafe fn release_preview(v: Ent) {
     // SAFETY: (all calls below) forwarded.
     unsafe {
+        on(N::SetEntityCollision, v, &[1, 1, 0]);
         on(N::FreezeEntityPosition, v, &[0]);
         on(N::SetEntityInvincible, v, &[0]);
         on(N::SetVehicleDoorsLocked, v, &[1]);
@@ -1131,6 +1335,7 @@ unsafe fn ready(v: Ent, wants: &Wants, me: Ent, inside: bool) {
     // SAFETY: (all calls below) forwarded.
     unsafe {
         on(N::SetVehicleOnGroundProperly, v, &[0, 0, 0]);
+        lift_above_ground(v);
         if wants.vehicle_god {
             vehicle_god(v, true);
         }
@@ -1272,5 +1477,28 @@ unsafe fn presets_locked(base: usize, v: Ent) -> Option<Vec<u32>> {
             return Some(presets);
         }
         Some(Vec::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{along, under_ground};
+
+    #[test]
+    fn a_place_along_the_camera_is_that_far_its_way() {
+        let (x, y) = along([10.0, 20.0, 5.0], 0.0, 8.0);
+        assert!((x - 10.0).abs() < 1e-4 && (y - 28.0).abs() < 1e-4, "heading 0 is north");
+        let (x, y) = along([0.0, 0.0, 0.0], 90.0, 8.0);
+        assert!((x + 8.0).abs() < 1e-4 && y.abs() < 1e-4, "90 turns left, to the west");
+        let (x, y) = along([3.0, 4.0, 0.0], 217.0, 11.0);
+        assert!(((x - 3.0).hypot(y - 4.0) - 11.0).abs() < 1e-3, "the same distance any way");
+    }
+
+    #[test]
+    fn only_a_vehicle_below_the_ground_is_lifted() {
+        assert!(!under_ground(10.6, 10.0), "on its wheels");
+        assert!(!under_ground(9.9, 10.0), "a low car, within reason");
+        assert!(under_ground(9.0, 10.0));
+        assert!(under_ground(-40.0, 10.0), "fallen through");
     }
 }

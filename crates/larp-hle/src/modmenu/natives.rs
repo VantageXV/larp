@@ -54,6 +54,8 @@ natives! {
     GetEntityMaxHealth = 0x92E8F3C3EA28A89F @ 0x03C0_A3E0 / 3;
     GetEntityCoords = 0x6C660BB25792A0F9 @ 0x03C0_9D00 / 3;
     SetEntityCoords = 0xF9F5FD94F97BC258 @ 0x03C1_3760 / 9;
+    SetEntityCoordsNoOffset = 0x53E25C7ADC65CCAE @ 0x03C1_36D0 / 8;
+    SetEntityCollision = 0xF6BAC47309907DF6 @ 0x03C1_34D0 / 5;
     GetEntityHeading = 0x91D0AAF83DCF226A @ 0x03C0_9ED0 / 2;
     SetEntityHeading = 0xBA3B9AE430D463F9 @ 0x03C1_3B80 / 3;
     GetEntitySpeed = 0x5ACC207E04945AEF @ 0x03C0_A900 / 2;
@@ -83,6 +85,7 @@ natives! {
     SetParkedVehicleDensityThisFrame = 0xC729E2B501205689 @ 0x04A9_08C0 / 1;
     SetAmbientPedDensityThisFrame = 0x1DF591DA54F2AAC0 @ 0x04BD_BD40 / 1;
     SetScenarioPedDensityThisFrame = 0x5E3FC76785AA9EBC @ 0x04BD_B5E0 / 1;
+    GetGameplayCamCoord = 0xF467A691A6ACDFDF @ 0x03CD_1E40 / 0;
     GetGameplayCamRot = 0xA7D6A859FDAD2D4A @ 0x03CD_1FC0 / 1;
     IsWaypointActive = 0x3954A11BDFD4E440 @ 0x044C_0DE0 / 0;
     GetWaypointCoords = 0x3C0878C4D64CF2F8 @ 0x044B_E440 / 0;
