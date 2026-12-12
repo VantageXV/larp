@@ -106,7 +106,7 @@ struct Rebind {
 
 #[derive(Default)]
 pub(super) struct Menu {
-    open: bool,
+    pub(super) open: bool,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
     cursor: [usize; PAGE_COUNT],

@@ -121,6 +121,11 @@ struct State {
     applied: bool,
 }
 
+/// Whether the F10 menu is shown (the story menu stays out of its way).
+pub fn is_open() -> bool {
+    STATE.try_lock().is_ok_and(|s| s.as_ref().is_some_and(|s| s.menu.open))
+}
+
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// A change waits for the manager's update: the one thing the update's
 /// hook reads while none does.

@@ -24,6 +24,8 @@ pub mod modmenu;
 pub mod settings;
 pub mod vehicle;
 
+/// Set at the title's first in-game tick (`apps/larp` `hooks.rs`): the loading screen is over.
+pub static WORLD_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
 pub use larp_gpu::bvh;

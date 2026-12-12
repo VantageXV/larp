@@ -544,7 +544,7 @@ impl Menu {
             let tone = if matches!(it.act, Act::Info) { Tone::Dim } else { Tone::Text };
             let mut spans = vec![span(1, format!("{}{marker}", it.label), tone)];
             if let Some((v, t)) = &it.value {
-                spans.push(span(COLUMNS - 1 - larp_core::i18n::display_width(v) as u16, v.clone(), *t));
+                spans.push(span(COLUMNS - 1 - v.chars().count() as u16, v.clone(), *t));
             }
             rows.push(row(if selected { Band::Selected } else { Band::Plain }, spans));
         }
@@ -567,7 +567,7 @@ impl Menu {
             _ => "Arrows move  Enter select  Esc back",
         };
         rows.push(row(Band::Plain, vec![span(1, hint.to_string(), Tone::Dim)]));
-        Panel { columns: COLUMNS, rows }.fit(COLUMNS)
+        Panel { columns: COLUMNS, rows }
     }
 }
 

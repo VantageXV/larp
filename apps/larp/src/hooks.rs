@@ -1005,6 +1005,11 @@ static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
+    // The first in-game tick: the loading screen is over and the world runs
+    // (the story menu waits for it, `larp_hle::modmenu`).
+    if !larp_hle::WORLD_STARTED.load(Ordering::Relaxed) && !larp_hle::WORLD_STARTED.swap(true, Ordering::Relaxed) {
+        tracing::info!("world starts: the title's first in-game tick");
+    }
     larp_hle::reflex::tick_begin();
     let result = original(state);
     larp_hle::reflex::tick_end();
