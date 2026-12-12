@@ -21,6 +21,7 @@ mod registry;
 pub mod rainrange;
 pub mod runtime;
 pub mod modmenu;
+pub mod speedometer;
 pub mod settings;
 pub mod vehicle;
 

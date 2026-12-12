@@ -130,6 +130,9 @@ pub enum Seat {
 }
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// The image, once it is known to be build 1.0.2.1, for reads only (the
+/// speedometer's, [`vehicle_position`]); 0 on another build.
+static READ_BASE: AtomicUsize = AtomicUsize::new(0);
 static AC_AFTER: AtomicUsize = AtomicUsize::new(0);
 static AC_HOOKED: AtomicBool = AtomicBool::new(false);
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
@@ -229,6 +232,12 @@ pub fn set_keyboard_driving(on: bool) {
 /// Installs vehicle seat + auto-center support when MnK (`bindings.ini`) is on
 /// and the image is build 1.0.2.1 (`blake3_hex`). Call before the title runs.
 pub fn install_for(blake3_hex: &str, base: usize) {
+    // The speedometer (`crate::speedometer`) reads where the player's
+    // vehicle is, whatever else is on: it is switched in the menu while the
+    // title runs. Only reads; nothing is hooked for it.
+    if blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
+        READ_BASE.store(base, Ordering::Release);
+    }
     let Some(cfg) = crate::modules::gameinput::mnk::vehicle_settings() else {
         return;
     };
@@ -596,6 +605,57 @@ unsafe fn ped_from_pool_ref(base: usize, ped_ref: u32) -> Option<u64> {
         }
         let ped = storage.checked_add(u64::from(idx).checked_mul(elem_size)?)?;
         (ptr_ok(ped) && ((ped + 0x30) as *const u8).read() == ENTITY_TYPE_PED).then_some(ped)
+    }
+}
+
+/// An entity's position (`+0x70`, 16 bytes) as the title stores it: `x`, `y`
+/// and `z` as floats in the first three dwords, and in the fourth two
+/// signed 16-bit counts of 32 m added to `x` (its low half) and `y` (its high
+/// half), as `GET_ENTITY_COORDS` decodes it.
+pub(crate) const ENTITY_POSITION_OFF: u64 = 0x70;
+
+/// [`ENTITY_POSITION_OFF`]'s 16 bytes as a position in metres.
+pub(crate) fn decode_position(raw: [u32; 4]) -> [f32; 3] {
+    let sector = |half: u32| f32::from(half as u16 as i16) * 32.0;
+    [
+        f32::from_bits(raw[0]) + sector(raw[3] & 0xffff),
+        f32::from_bits(raw[1]) + sector(raw[3] >> 16),
+        f32::from_bits(raw[2]),
+    ]
+}
+
+/// # Safety
+/// `base` is the 1.0.2.1 image.
+unsafe fn vehicle_position_in(base: usize) -> Option<[f32; 3]> {
+    // SAFETY: the caller's image; each pointer checked before it is read.
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) {
+            return None;
+        }
+        let handle = ((player + 0x9c) as *const u32).read_unaligned();
+        let veh = vehicle_ped_is_in(base, player, handle)?;
+        let raw = ((veh + ENTITY_POSITION_OFF) as *const [u32; 4]).read_unaligned();
+        let at = decode_position(raw);
+        at.iter().all(|v| v.is_finite()).then_some(at)
+    }
+}
+
+/// Where the vehicle the local player sits in (any seat) is, in metres;
+/// none on foot, out of play (front end, pause, map), while a camera other
+/// than the gameplay one shows (cinematic, cutscenes), or on another build.
+pub fn vehicle_position() -> Option<[f32; 3]> {
+    let base = READ_BASE.load(Ordering::Acquire);
+    if base == 0 || !in_play(base) {
+        return None;
+    }
+    // SAFETY: `READ_BASE` is set only for build 1.0.2.1; `in_play` saw a
+    // local player.
+    unsafe {
+        if cinematic_camera_active_in(base).0 {
+            return None;
+        }
+        vehicle_position_in(base)
     }
 }
 

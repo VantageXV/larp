@@ -50,6 +50,11 @@ pub enum Target {
     /// DLSS 5 neural rendering on DLSS's picture (`larp_gpu::dlss5`): its
     /// switch and options; `None` passes the runtime's own value.
     Dlss5(Dlss5),
+    /// The in-vehicle speedometer (`larp_hle::speedometer`): 0 off, 1 on.
+    Speedometer,
+    /// The speedometer's unit (`larp_hle::speedometer::Units`): 0 mph,
+    /// 1 km/h, 2 knots.
+    SpeedUnits,
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
     FrameGeneration,
@@ -93,6 +98,8 @@ impl Target {
             Target::Sharpening => Some("0.2"),
             Target::RayReconstruction => Some("off"),
             Target::Dlss5(k) => Some(k.default_text()),
+            Target::Speedometer => Some("off"),
+            Target::SpeedUnits => Some("mph"),
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
             Target::FrameWarp => Some("off"),
@@ -120,6 +127,8 @@ impl Target {
             | Target::Sharpener
             | Target::RayReconstruction
             | Target::Dlss5(_)
+            | Target::Speedometer
+            | Target::SpeedUnits
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -704,6 +713,26 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_FIRST_PERSON"),
+    },
+    Setting {
+        key: "speedometer",
+        page: Page::Picture,
+        label: "Speedometer",
+        about: "The vehicle's speed in the bottom right corner while you drive, ride or fly. Game build 1.0.2.1 only. Takes effect at once.",
+        target: Target::Speedometer,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_SPEEDOMETER"),
+    },
+    Setting {
+        key: "speed_units",
+        page: Page::Picture,
+        label: "Speedometer unit",
+        about: "The unit the speedometer shows: miles an hour, kilometres an hour, or knots.",
+        target: Target::SpeedUnits,
+        choices: &[c("mph", 0.0), c("km/h", 1.0), c("knots", 2.0)],
+        when: When::Now,
+        env: Some("LARP_SPEED_UNITS"),
     },
     Setting {
         key: "vignette",

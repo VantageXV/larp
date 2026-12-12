@@ -222,6 +222,8 @@ fn make(ngx: &crate::dlss::Ngx, list: *mut c_void, render: [u32; 2], output: [u3
     map.set_u32(c"DLSSNR.Width", output[0]);
     map.set_u32(c"DLSSNR.Height", output[1]);
     map.set_f32(c"DLSSNR.ScalingRatio", f32::from_bits(with.0));
+    // The runtime computes its scaling ratio from this when asked (its own error text names it).
+    map.set_i32(c"PerfQualityValue", crate::dlss::perf_quality(f32::from_bits(with.0)));
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
     if with.1 != u32::MAX {
         map.set_u32(c"DLSSNR.Hint.Render.Preset", with.1);

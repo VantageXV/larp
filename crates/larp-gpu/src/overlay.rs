@@ -98,9 +98,11 @@ enum Place {
     Corner = 1,
     Top = 2,
     Side = 3,
+    /// The bottom right corner: the speedometer (`larp_hle::speedometer`).
+    Speed = 4,
 }
 
-const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Side];
+const PLACES: [Place; 5] = [Place::Middle, Place::Corner, Place::Top, Place::Side, Place::Speed];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -109,7 +111,7 @@ struct Slot {
     panel: Mutex<Option<(u64, Panel)>>,
 }
 
-static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
+static SLOTS: [Slot; 5] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 5];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -179,6 +181,22 @@ pub fn show_side(panel: Panel) {
 /// Shows no panel at the left edge from the next present on.
 pub fn hide_side() {
     take_away(Place::Side);
+}
+
+/// Shows `panel` in the bottom right corner from the next present on, in
+/// place of the one shown there (the speedometer, `larp_hle::speedometer`).
+pub fn show_speed(panel: Panel) {
+    put(Place::Speed, panel);
+}
+
+/// Shows no panel in the bottom right corner from the next present on.
+pub fn hide_speed() {
+    take_away(Place::Speed);
+}
+
+/// Whether the bottom right corner shows a panel.
+pub fn speed_shown() -> bool {
+    SLOTS[Place::Speed as usize].shown.load(Ordering::Acquire)
 }
 
 /// Whether a panel is to be drawn.
@@ -814,7 +832,7 @@ mod copy {
         ((corner_scale(back_height) * 4.0 / 3.0 * 8.0).round() / 8.0).clamp(0.5, 5.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
+    static DRAWN: [Mutex<Option<Drawn>>; 5] = [const { Mutex::new(None) }; 5];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -913,7 +931,7 @@ mod copy {
                 let s = scale(panel, width, height);
                 (s > 0).then(|| Look::menu(s))
             }
-            Place::Corner | Place::Top => corner_look(panel, width, height),
+            Place::Corner | Place::Top | Place::Speed => corner_look(panel, width, height),
             Place::Side => {
                 // A third larger than the corner's text: read while playing.
                 let look = Look::side(side_scale(height));
@@ -948,6 +966,7 @@ mod copy {
             Place::Corner => (inset, inset),
             Place::Top => ((width - f.Width) / 2, inset),
             Place::Side => (inset, ((height - f.Height) / 2).max(inset)),
+            Place::Speed => (width - f.Width - inset, height - f.Height - inset),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.

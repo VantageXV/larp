@@ -1196,7 +1196,7 @@ fn once_failed(what: &str, result: u32) {
 /// UltraQuality (4) but refuses to make a feature with it (0xBAD00010,
 /// for DLSS and Ray Reconstruction alike), and takes any render size up to
 /// the output's under MaxQuality.
-fn perf_quality(ratio: f32) -> i32 {
+pub(crate) fn perf_quality(ratio: f32) -> i32 {
     match ratio {
         r if r >= NATIVE => 5, // DLAA
         r if r >= 0.65 => 2,   // MaxQuality (0.667; Ultra Quality's 0.77 too)
