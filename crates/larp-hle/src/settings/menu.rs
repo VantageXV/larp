@@ -128,11 +128,12 @@ pub(super) struct Menu {
     note: Option<String>,
 }
 
-/// The options of settings page `page`, by index into the state's: not one given
-/// at the launch alone.
+/// The options of settings page `page`, by index into the state's (the
+/// Resolution among them: since 2026-12-12 (vodka-perf) it is set here and
+/// saved, for the next start, as any option of [`When::Start`]).
 fn on_page(s: &State, page: usize) -> Vec<usize> {
     (0..s.opts.len())
-        .filter(|&i| s.opts[i].def.page == PAGES[page] && !s.opts[i].def.at_launch() && !s.opts[i].def.ini_only())
+        .filter(|&i| s.opts[i].def.page == PAGES[page] && !s.opts[i].def.ini_only())
         .collect()
 }
 

@@ -51,6 +51,7 @@ mimalloc = { version = "0.1.52", default-features = false }
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(pgo_gen)"] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
@@ -73,6 +74,12 @@ opt-level = 2
 debug = "line-tables-only"
 # Whole-program Fat LTO across crates (`larp-hle` <-> `larp-gpu` hot path).
 lto = "fat"
+
+# The performance build (2026-12-12 vodka-perf): release with one code generation unit, so the whole
+# program is optimised as one (with a profile from the game: -Cprofile-use, see the build folder's BUILD.txt).
+[profile.perf]
+inherits = "release"
+codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p larp --features diagnostics`),

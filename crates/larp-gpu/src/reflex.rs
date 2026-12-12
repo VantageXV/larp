@@ -432,13 +432,36 @@ fn mark(api: Backend, frame: u64, kind: Kind) {
     }
 }
 
+fn parse_sleep_enabled(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Whether [`tick_begin`] calls the driver's pre-tick sleep (`LARP_REFLEX_SLEEP`,
+/// default on; ported from larp-fast). `LARP_REFLEX_SLEEP=0` keeps Reflex and
+/// every frame marker (frame generation needs them) but lets the game prepare
+/// one frame ahead, so the card does not wait for the CPU side. Only when a
+/// frame's simulation starts changes, not what is drawn; about one frame more
+/// input latency.
+fn sleep_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_sleep_enabled(std::env::var("LARP_REFLEX_SLEEP").ok().as_deref());
+        if !on {
+            tracing::info!(
+                "Reflex: pre-tick CPU sleep off (LARP_REFLEX_SLEEP=0); its frame markers stay on for frame generation"
+            );
+        }
+        on
+    })
+}
+
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
     let Some(api) = api() else { return };
     // Numbered first: Streamline's sleep is for the frame about to begin.
     let frame = number();
-    {
+    if sleep_enabled() {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let slept_ok = match api {

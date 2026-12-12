@@ -7,9 +7,9 @@
 //! `LARP_ULTRAWIDE=1` (the launcher's Ultrawide toggle) starts the built-in
 //! VI-Ultrawide by outcome (github.com/outcome/VI-Ultrawide, crate
 //! `larp-ultrawide`), its options in `ultrawide\uw-options.ini`. A 16:10
-//! Resolution (`LARP_RESOLUTION=2560x1600`, ...), which the title's own
-//! mode list lacks, starts its resolution, aspect and UI patches alone, at
-//! that size.
+//! Resolution (F10's, saved in the title's settings file, or
+//! `LARP_RESOLUTION=2560x1600`, ...), which the title's own mode list lacks,
+//! starts its resolution, aspect and UI patches alone, at that size.
 //!
 //! The `.asi` files beside a plugin host ([`ASI_HOSTS`], ViceHook) are left
 //! to that host, which loads them itself once it has loaded; if it fails to
@@ -144,7 +144,7 @@ fn mod_dirs() -> Vec<PathBuf> {
 /// `game_dir` is the title's folder (its version check).
 pub fn start_ultrawide(game_dir: Option<&Path>) {
     let toggled = std::env::var("LARP_ULTRAWIDE").is_ok_and(|v| v.trim() == "1");
-    let custom = unlisted_resolution();
+    let custom = unlisted_resolution(game_dir);
     if !toggled && custom.is_none() {
         return;
     }
@@ -173,13 +173,16 @@ pub fn start_ultrawide(game_dir: Option<&Path>) {
     }
 }
 
-/// The Resolution option's size (`LARP_RESOLUTION`) when the title's own
-/// mode list does not have it (the 16:10 sizes): those need
+/// The Resolution option's size (`LARP_RESOLUTION`, else F10's as the
+/// title's settings file in `game_dir`'s data folder saves it) when the
+/// title's own mode list does not have it (the 16:10 sizes): those need
 /// [`larp_ultrawide`]'s any-resolution patches, which this then starts
 /// with that size whatever the Ultrawide toggle says.
-fn unlisted_resolution() -> Option<(u32, u32)> {
-    let text = std::env::var("LARP_RESOLUTION").ok()?;
-    let (w, h) = larp_game::settings::output_choice(&text)?;
+fn unlisted_resolution(game_dir: Option<&Path>) -> Option<(u32, u32)> {
+    let (w, h) = match std::env::var("LARP_RESOLUTION") {
+        Ok(text) => larp_game::settings::output_choice(&text)?,
+        Err(_) => larp_hle::settings::saved_output_size(game_dir?)?,
+    };
     (!larp_game::settings::title_lists(w, h)).then_some((w, h))
 }
 

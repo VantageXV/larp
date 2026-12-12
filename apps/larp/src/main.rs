@@ -210,7 +210,30 @@ enum Console {
     SeriesS,
 }
 
+/// Profile-guided builds only (`--cfg pgo_gen` with `-Cprofile-generate`;
+/// ported from larp-fast 2d91d16d): the counters written every 30 s, as the
+/// process is ended without an exit (`TerminateProcess` at the title's end).
+/// Called (and not inlined) in every build, so `main` is the same in the
+/// profiling build and the one that uses its profile.
+#[inline(never)]
+fn pgo_writer() {
+    #[cfg(pgo_gen)]
+    {
+        unsafe extern "C" {
+            fn __llvm_profile_write_file() -> i32;
+        }
+        std::thread::spawn(|| {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+                // SAFETY: the profiling runtime linked by `-Cprofile-generate`.
+                unsafe { __llvm_profile_write_file() };
+            }
+        });
+    }
+}
+
 fn main() -> Result<()> {
+    pgo_writer();
     #[cfg(windows)]
     tune_allocator();
     larp_core::logging::init();

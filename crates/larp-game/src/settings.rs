@@ -283,8 +283,7 @@ pub enum When {
     /// effect at once.
     Reset,
     /// At the next start, for the reason given: the field's only reader
-    /// runs once. An option declared so is given at the launch alone
-    /// ([`Setting::at_launch`]).
+    /// runs once.
     Start(&'static str),
 }
 
@@ -307,8 +306,7 @@ pub struct Choice {
     pub value: f64,
 }
 
-/// One option: of the file and the menu, or given at the launch alone
-/// ([`Setting::at_launch`]).
+/// One option, of the file and the menu.
 #[derive(Debug, Clone, Copy)]
 pub struct Setting {
     /// The file's key (ours, not the title's); the option's name in the log.
@@ -330,24 +328,7 @@ impl Setting {
     pub const fn ini_only(&self) -> bool {
         matches!(self.target, Target::FrameWarp)
     }
-
-
-    /// Whether the option is given at the launch alone, by its environment
-    /// variable: the output size, which the launcher passes through
-    /// `LARP_RESOLUTION` instead of writing into `settings.ini`.
-    pub const fn at_launch(&self) -> bool {
-        matches!(self.target, Target::OutputSize { .. })
-    }
 }
-
-/// An option given at the launch alone has a variable to be given by.
-const _: () = {
-    let mut i = 0;
-    while i < SETTINGS.len() {
-        assert!(!SETTINGS[i].at_launch() || SETTINGS[i].env.is_some());
-        i += 1;
-    }
-};
 
 const fn c(text: &'static str, value: f64) -> Choice {
     Choice { text, value }
@@ -414,8 +395,10 @@ const fn untested(
     Setting { key, page: Page::Untested, label, about, target: field(at, kind), choices, when, env: None }
 }
 
-/// Every option: those of the file and the menu in their order there, and
-/// the one given at the launch alone. Left out of the
+/// Every option, of the file and the menu, in their order there. The output
+/// size (Resolution) is one of them since 2026-12-12 (vodka-perf): VODKA gave
+/// it at the launch alone (`LARP_RESOLUTION`, which still wins over the
+/// file). Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
 /// presentation decides on this host (adapter and output, the other
 /// resolutions, refresh rate, the window, triple buffering) and the HDR
@@ -1053,7 +1036,6 @@ mod tests {
             assert_eq!(s.choices, SWITCH, "{key}");
             assert_eq!(s.target.layer_default(), Some("on"), "{key}");
             assert!(!s.target.in_block(), "{key}");
-            assert!(!s.at_launch(), "{key}");
             assert!(matches!(s.when, When::Start(_)), "{key}");
             assert_eq!(s.env, Some(format!("LARP_{}", key.to_ascii_uppercase()).as_str()), "{key}");
             assert!(s.about.starts_with("Experimental"), "{key}");

@@ -18,9 +18,10 @@
 //! boundary before it makes the renderer's resources again
 //! (`larp_game::settings::When::Reset`).
 //!
-//! An option the title takes only at its start (the output size) is given
-//! at the launch by its environment variable and is in neither the file nor
-//! the menu (`larp_game::settings::Setting::at_launch`).
+//! An option the title takes only at its start (the output size) is in the
+//! file and the menu like the others (since 2026-12-12, vodka-perf; VODKA had
+//! it at the launch alone): a change in the menu is saved and the next start
+//! takes it, and its environment variable (`LARP_RESOLUTION`) still wins.
 
 mod file;
 mod menu;
@@ -396,19 +397,6 @@ pub fn load(path: PathBuf) {
             );
             continue;
         };
-        if o.def.at_launch() {
-            // Not read from the file; `default` there asks for nothing.
-            if !e.value.eq_ignore_ascii_case("default") {
-                tracing::warn!(
-                    "settings: {} line {}: {} is given at the launch ({}), not in this file; ignored",
-                    path.display(),
-                    e.line,
-                    e.key,
-                    o.def.env.unwrap_or_default()
-                );
-            }
-            continue;
-        }
         match parse(o.def, e.value) {
             Some(pick) => o.wanted = pick,
             None => tracing::warn!(
@@ -447,7 +435,7 @@ pub fn load(path: PathBuf) {
             format!(
                 "{} of {} options set: {}",
                 set.len(),
-                opts.iter().filter(|o| !o.def.at_launch()).count(),
+                opts.len(),
                 set.join(", ")
             )
         },
@@ -458,9 +446,10 @@ pub fn load(path: PathBuf) {
         }
     );
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
-        let given = match &o.env {
-            Some((_, v)) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
-            None => "the title's own, its saved setting".to_owned(),
+        let given = match (&o.env, o.written()) {
+            (Some((_, v)), _) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
+            (None, Some(v)) => format!("{} from {} (F10 Resolution)", o.number(v), path.display()),
+            (None, None) => "the title's own, its saved setting".to_owned(),
         };
         println!("resolution     the title's output size this run: {given}");
     }
@@ -475,13 +464,31 @@ pub fn load(path: PathBuf) {
     });
 }
 
-/// The output size this run asks for (the environment's); `None` where the
-/// title keeps its own saved one. Known from [`load`] on.
+/// The output size this run asks for (the environment's, else the file's);
+/// `None` where the title keeps its own saved one. Known from [`load`] on.
 pub fn output_size() -> Option<(u32, u32)> {
     let guard = state();
     let s = guard.as_ref()?;
     let o = s.opts.iter().find(|o| matches!(o.def.target, Target::OutputSize { .. }))?;
-    o.env.as_ref().map(|(_, v)| size_of(*v))
+    o.written().map(size_of)
+}
+
+/// The output size the settings file of the title in `title_dir` saves
+/// (its Resolution, set in F10), read before the title is started and the
+/// file [`load`]ed: for `apps/larp`'s any-resolution patches for a size the
+/// title does not list (16:10), which go in before it runs. `None` for
+/// `default`, no such line or no file. The file's place as [`load`] is given
+/// it (`apps/larp` run: the data folder's `<title id>\settings.ini`).
+pub fn saved_output_size(title_dir: &Path) -> Option<(u32, u32)> {
+    let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    let title = crate::runtime::Title::from_manifest(&manifest);
+    let storage = larp_core::Config::load().ok()?.data_subdir(&format!("{:08X}/storage", title.id)).ok()?;
+    let text = std::fs::read_to_string(crate::runtime::Title { storage, ..title }.settings_file()).ok()?;
+    let def = SETTINGS.iter().find(|s| matches!(s.target, Target::OutputSize { .. }))?;
+    let file = file::File::parse(&text);
+    let entry = file.entries().find(|e| e.key == def.key)?;
+    let pick = parse(def, entry.value)??;
+    Some(size_of(def.choices[pick].value))
 }
 
 /// Whether this run keeps one of the title's screen effects (the variable's value, else the
@@ -1207,8 +1214,54 @@ mod tests {
         assert_eq!(listed_within(800, 600), (1280, 720));
     }
 
+    /// The menu tests share the one settings state.
+    static MENU_TEST: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn resolution_is_set_in_the_menu_and_saved_for_the_next_start() {
+        let _one = MENU_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let def = SETTINGS.iter().find(|s| matches!(s.target, Target::OutputSize { .. })).unwrap();
+        assert_eq!(def.key, "resolution");
+        assert!(file::default_text().contains("\nresolution = default"), "in the file");
+        let path = std::env::temp_dir().join(format!("larp-resolution-menu-{}.ini", std::process::id()));
+        let at_1440 = parse(def, "2560x1440").unwrap();
+        *state() = Some(State {
+            path: path.clone(),
+            file: file::File::parse("[picture]\nresolution = 2560x1440\n"),
+            opts: vec![Opt { def, wanted: at_1440, running: at_1440, queued: None, title: None, env: None }],
+            menu: menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        });
+        // The file's size is this run's (the title's first apply puts it in).
+        assert_eq!(output_size(), Some((2560, 1440)));
+
+        let press = |action| {
+            assert!(input(action, true));
+            input(0, false);
+        };
+        press(TOGGLE);
+        press(CONFIRM);
+        // Two choices up the list: 2560x1600, then 3840x2160.
+        press(LEFT);
+        press(LEFT);
+        press(CONFIRM);
+        // Saved for the next start; this run keeps the size it started at.
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("resolution = 3840x2160"), "{saved}");
+        let s = state().as_ref().map(|s| (s.opts[0].wanted, s.opts[0].running)).unwrap();
+        assert_eq!(s, (parse(def, "3840x2160").unwrap(), at_1440));
+        assert_eq!(output_size(), Some((2560, 1440)));
+
+        press(TOGGLE);
+        *state() = None;
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn ray_reconstruction_changes_live_and_saves_from_picture_menu() {
+        let _one = MENU_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let def = SETTINGS.iter().find(|setting| setting.target == Target::RayReconstruction).unwrap();
         let path = std::env::temp_dir().join(format!("larp-rr-menu-{}.ini", std::process::id()));
         let contents = "[picture]\nray_reconstruction = off\n";
