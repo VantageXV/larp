@@ -811,6 +811,13 @@ pub fn prepare() -> Result<String, String> {
     let init_result = map.get_i32(c"SuperSampling.FeatureInitResult");
     let rr_capable = map.get_i32(c"SuperSamplingDenoising.Available") == Some(1);
     let rr_available = rr_capable && rr_runtime_present(model.as_deref());
+    // DLSS 5 neural rendering (`crate::dlss5`, feature 18): read whether or not it is asked
+    // for yet, as Ray Reconstruction's is.
+    let nr_caps = [
+        map.get_i32(c"DLSSNR.Available"),
+        map.get_i32(c"DLSSNR.FeatureInitResult"),
+        map.get_i32(c"DLSSNR.NeedsUpdatedDriver"),
+    ];
     // SAFETY: a map from `get_capability`, which the caller destroys.
     unsafe { destroy(caps) };
     if old_driver.is_some_and(|v| v != 0) {
@@ -823,6 +830,12 @@ pub fn prepare() -> Result<String, String> {
             model.as_deref().unwrap_or("none: LARP_DLSS_PATH unset")
         ));
     }
+    crate::dlss5::note_caps(
+        nr_caps[0],
+        nr_caps[1],
+        nr_caps[2],
+        model.as_deref().map(|m| std::path::Path::new(m).join("nvngx_dlssnr.dll").is_file()),
+    );
     let preset = preset();
     let negate_jitter = std::env::var("LARP_DLSS_JITTER").as_deref() == Ok("negate");
     let _ = NGX.set(Ngx {
@@ -1793,6 +1806,21 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
 
         if code == FFX_OK {
+            // DLSS 5 on DLSS's own output, before the sharpener reads it.
+            crate::dlss5::record(
+                list,
+                state,
+                &crate::dlss5::Upscaled {
+                    output: dlss_out,
+                    depth,
+                    vectors,
+                    render,
+                    upscale,
+                    vectors_scale: scale,
+                    reset,
+                    depth_inverted,
+                },
+            );
             if let Some((src, strength, mode)) = sharpen_src {
                 crate::sharpen::record_from(list, state, &src, out, hdr, strength, mode);
             }

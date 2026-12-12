@@ -54,6 +54,7 @@ mod shows;
 pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
+pub mod dlss5;
 pub mod dlssfg;
 pub mod framewarp;
 pub mod rr;

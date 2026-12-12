@@ -47,6 +47,9 @@ pub enum Target {
     Sharpener,
     /// DLSS Ray Reconstruction: 0 off, 1 on.
     RayReconstruction,
+    /// DLSS 5 neural rendering on DLSS's picture (`larp_gpu::dlss5`): its
+    /// switch and options; `None` passes the runtime's own value.
+    Dlss5(Dlss5),
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
     FrameGeneration,
@@ -89,6 +92,7 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("0.2"),
             Target::RayReconstruction => Some("off"),
+            Target::Dlss5(k) => Some(k.default_text()),
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
             Target::FrameWarp => Some("off"),
@@ -115,6 +119,7 @@ impl Target {
             | Target::Sharpening
             | Target::Sharpener
             | Target::RayReconstruction
+            | Target::Dlss5(_)
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -127,6 +132,47 @@ impl Target {
         }
     }
 }
+
+/// One of DLSS 5's options (`Target::Dlss5`), by the runtime's names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dlss5 {
+    /// On or off.
+    Enabled,
+    /// The part of the output its network works at (`DLSSNR.ScalingRatio`):
+    /// 1 max, 0.69 balanced, 0 the render size's part (performance).
+    Quality,
+    /// `DLSSNR.Intensity`, 0 to 1.
+    Intensity,
+    /// `DLSSNR.Style`, a number.
+    Style,
+    /// `DLSSNR.LocalStructureStrength`, `LocalToneStrength`,
+    /// `SkinStructureStrength`: 0 to 2.
+    LocalStructure,
+    LocalTone,
+    SkinStructure,
+    /// `DLSSNR.UseAutoMask`: 0 off, 1 on.
+    AutoMask,
+    /// `DLSSNR.Hint.Render.Preset`, a number.
+    Preset,
+}
+
+impl Dlss5 {
+    /// Its index in `larp_gpu::dlss5`'s options.
+    pub const fn index(self) -> u8 {
+        self as u8
+    }
+
+    /// What the layer does with it left at default, as the menu names it.
+    pub const fn default_text(self) -> &'static str {
+        match self {
+            Dlss5::Enabled => "off",
+            Dlss5::Quality => "max",
+            Dlss5::Intensity => "100%",
+            _ => "the runtime's own",
+        }
+    }
+}
+
 
 /// One of the title's screen effects the layer can leave out ([`Target::ScreenEffect`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -299,6 +345,20 @@ const fn c(text: &'static str, value: f64) -> Choice {
 }
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+
+/// A DLSS 5 strength, 0 to 2 in tenths.
+const STRENGTH: &[Choice] = &[
+    c("0", 0.0), c("0.1", 0.1), c("0.2", 0.2), c("0.3", 0.3), c("0.4", 0.4), c("0.5", 0.5), c("0.6", 0.6),
+    c("0.7", 0.7), c("0.8", 0.8), c("0.9", 0.9), c("1.0", 1.0), c("1.2", 1.2), c("1.4", 1.4), c("1.6", 1.6),
+    c("1.8", 1.8), c("2.0", 2.0),
+];
+
+/// 0 % to 100 % in steps of 5, as 0 to 1 (DLSS 5's intensity).
+const DLSS5_PERCENT: &[Choice] = &[
+    c("0%", 0.0), c("5%", 0.05), c("10%", 0.1), c("15%", 0.15), c("20%", 0.2), c("25%", 0.25), c("30%", 0.3),
+    c("35%", 0.35), c("40%", 0.4), c("45%", 0.45), c("50%", 0.5), c("55%", 0.55), c("60%", 0.6), c("65%", 0.65),
+    c("70%", 0.7), c("75%", 0.75), c("80%", 0.8), c("85%", 0.85), c("90%", 0.9), c("95%", 0.95), c("100%", 1.0),
+];
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
@@ -484,6 +544,96 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: Some("LARP_RR"),
+    },
+    Setting {
+        key: "dlss5",
+        page: Page::Picture,
+        label: "DLSS 5 (neural rendering)",
+        about: "NVIDIA's DLSS 5 neural rendering on DLSS's upscaled picture, switched live. Only with DLSS as the upscaler, and only with a DLSS 5 runtime (nvngx_dlssnr.dll) in bin\\dlss, which larp does not ship. Experimental: if NGX refuses it or it fails three frames in a row, the picture stays as DLSS makes it (turn it off and on to try again).",
+        target: Target::Dlss5(Dlss5::Enabled),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "dlss5_quality",
+        page: Page::Picture,
+        label: "DLSS 5 quality",
+        about: "The resolution DLSS 5's network works at, as a part of the output: max (full), balanced (69%), or performance (the render size). As RenoDX's modes; higher costs more frame time.",
+        target: Target::Dlss5(Dlss5::Quality),
+        choices: &[c("performance", 0.0), c("balanced", 0.69), c("max", 1.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "dlss5_intensity",
+        page: Page::Picture,
+        label: "DLSS 5 intensity",
+        about: "How strongly DLSS 5's result replaces DLSS's picture: 0% none, 100% all of it.",
+        target: Target::Dlss5(Dlss5::Intensity),
+        choices: DLSS5_PERCENT,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "dlss5_style",
+        page: Page::Picture,
+        label: "DLSS 5 style",
+        about: "The runtime's style number (DLSSNR.Style). What each number looks like is the runtime's; default passes none.",
+        target: Target::Dlss5(Dlss5::Style),
+        choices: &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "dlss5_local_structure",
+        page: Page::Picture,
+        label: "DLSS 5 local structure",
+        about: "How much fine surface detail DLSS 5 adds (DLSSNR.LocalStructureStrength). Default passes none.",
+        target: Target::Dlss5(Dlss5::LocalStructure),
+        choices: STRENGTH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "dlss5_local_tone",
+        page: Page::Picture,
+        label: "DLSS 5 local tone",
+        about: "How much DLSS 5 reworks local contrast and lighting (DLSSNR.LocalToneStrength). Default passes none.",
+        target: Target::Dlss5(Dlss5::LocalTone),
+        choices: STRENGTH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "dlss5_skin_structure",
+        page: Page::Picture,
+        label: "DLSS 5 skin detail",
+        about: "How much DLSS 5 works on faces and skin (DLSSNR.SkinStructureStrength). Default passes none.",
+        target: Target::Dlss5(Dlss5::SkinStructure),
+        choices: STRENGTH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "dlss5_auto_mask",
+        page: Page::Picture,
+        label: "DLSS 5 auto mask",
+        about: "Lets DLSS 5 find what to leave alone itself (DLSSNR.UseAutoMask), such as the HUD. Default passes none.",
+        target: Target::Dlss5(Dlss5::AutoMask),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "dlss5_preset",
+        page: Page::Picture,
+        label: "DLSS 5 model preset",
+        about: "Which of the runtime's models runs (DLSSNR.Hint.Render.Preset). One the runtime lacks falls back to its own default. Default passes none.",
+        target: Target::Dlss5(Dlss5::Preset),
+        choices: &[c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)],
+        when: When::Now,
+        env: None,
     },
     Setting {
         key: "frame_generation",
